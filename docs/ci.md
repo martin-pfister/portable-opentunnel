@@ -84,22 +84,24 @@ and manual dispatches. Its jobs:
 4. **Release:** on pushes to `main` only, once all three pass, publish the
    exact tested packages. A `resolve` job in between records the tested
    packages' artifact IDs for the publishing job.
-5. **Docker build from source:** on pull requests and manual dispatches,
-   builds the [Dockerfile](../Dockerfile)'s source stage and runs the linkage
-   check on the exported binary, so the source build path cannot rot while
-   the image publish path only repackages tested binaries.
+5. **Docker image build and smoke test:** on pull requests and manual
+   dispatches, builds the [Dockerfile](../Dockerfile)'s image from source,
+   checks the source-built binary's linkage, then feeds that binary through
+   the tested-binary path the publishing job uses. Both images get the same
+   [smoke test](#container-images) as the published ones, so neither path can
+   rot while publishing only repackages tested binaries.
 6. **Container images:** on pushes to `main` only, publish the tested
    packages as images ([below](#container-images)).
 
 Every check job installs the toolchain named in `rust-toolchain.toml`, the
 only place the Rust version is pinned. Actions are pinned to commit SHAs.
 Build and test jobs inherit `contents: read`; the release job gets
-`contents: write`, and the container jobs get `packages: write`. The release
-job uses the built-in token and does not check out or execute repository
-code. The `docker-push` job must check out the repository because the
-Dockerfile is part of the build context; it executes only the Dockerfile's
-fixed instructions against checksum-verified tested packages, and keeps its
-verification steps inline like the release job does. There is no
+`contents: write`, and the container jobs get `packages: write`, all with the
+built-in token. The publishing jobs check out the triggering commit without
+persisted credentials and verify every downloaded package with
+[`verify-package.sh`](../scripts/ci/verify-package.sh), the one copy of that
+check. They never compile code: they publish the test job's packages, and the
+image build only copies the tested binary onto Alpine. There is no
 `pull_request_target` trigger.
 
 ## How the tests run
@@ -134,8 +136,9 @@ On pushes to `main`, the test job packages the tested binary for each target:
 releases; the build number is in the release tag.
 
 The publishing job downloads the tested packages from the matrix artifacts and
-verifies, for each target, the checksum and the internal
-`portable-opentunnel-linux-<arch>.metadata.json`. It tags the tested commit as
+verifies, for each target, the file set, the checksum, and the internal
+`portable-opentunnel-linux-<arch>.metadata.json` (build, commit, run, attempt,
+target, digest) with [`verify-package.sh`](../scripts/ci/verify-package.sh). It tags the tested commit as
 `build-<number>` and publishes after uploading every archive and checksum. The
 Actions artifacts, including the metadata, expire after 30 days; the release
 assets do not share that retention limit.
@@ -155,15 +158,15 @@ container images to
 [docs/docker.md](docker.md) describes the tags and compose usage.
 
 `docker-push` runs one leg per supported architecture, each on a native
-runner of that architecture so no QEMU is involved. A leg repeats the release
-job's verification (package file set, archive checksum, and metadata) for its
-target, unpacks the tested binary into the build context, and builds a
-single-platform image whose only instructions copy that binary onto Alpine.
-It pushes `build-<number>-x86_64` / `build-<number>-aarch64` and smoke-tests
-the pushed image by digest on the native runner: `--version` must report the
-same build ID the test job baked into the binary, `url` on empty state must
-exit 3, and a fresh named volume must be writable by the image's default
-user.
+runner of that architecture so no QEMU is involved. A leg runs the release
+job's `verify-package.sh` on its target's package, unpacks the tested binary
+into the build context, and builds a single-platform image whose only
+instructions copy that binary onto Alpine. It pushes
+`build-<number>-x86_64` / `build-<number>-aarch64` and runs
+[`smoke-test-image.sh`](../scripts/ci/smoke-test-image.sh) on the pushed image
+by digest on the native runner: `--version` must report the same build ID the
+test job baked into the binary, `url` on empty state must exit 3, and a fresh
+named volume must be writable by the image's default user.
 
 `docker-manifest` merges the architecture tags with
 `docker buildx imagetools create` into the multi-arch `build-<number>` tag
