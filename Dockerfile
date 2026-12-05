@@ -12,6 +12,9 @@
 #     published image contains exactly the binary the test job tested — the
 #     same contract the release job applies to the GitHub Release assets.
 #
+# The selection is BINARY_SOURCE, a global-scope ARG that names the stage to
+# build from, because COPY --from does not expand variables.
+#
 #   docker build .                                              # from source
 #   docker build --build-arg BINARY_SOURCE=tested .             # tested binary
 #   docker build --target source-binary --output type=local,dest=. .
@@ -19,6 +22,7 @@
 # BUILD_ID stamps --version (default dev); COMMIT lands in an OCI label.
 
 ARG ALPINE_VERSION=3.25
+ARG BINARY_SOURCE=source
 
 FROM rust:1-alpine AS source
 # ring contains C and assembly, so a musl-targeting C compiler is needed.
@@ -49,8 +53,11 @@ COPY portable-opentunnel /out/portable-opentunnel
 FROM scratch AS source-binary
 COPY --from=source /out/portable-opentunnel /portable-opentunnel
 
+# Alias the selected binary source under one fixed stage name for the runtime
+# stage below; with the default this reuses the source stage as-is.
+FROM ${BINARY_SOURCE} AS selected
+
 FROM alpine:${ALPINE_VERSION} AS runtime
-ARG BINARY_SOURCE=source
 ARG BUILD_ID=dev
 ARG COMMIT=unknown
 LABEL org.opencontainers.image.title="portable-opentunnel" \
@@ -66,7 +73,7 @@ LABEL org.opencontainers.image.title="portable-opentunnel" \
 RUN addgroup -S ot \
     && adduser -S -D -G ot ot \
     && install -d -m 0700 -o ot -g ot /state
-COPY --from=${BINARY_SOURCE} /out/portable-opentunnel /usr/local/bin/portable-opentunnel
+COPY --from=selected /out/portable-opentunnel /usr/local/bin/portable-opentunnel
 ENV TMPDIR=/tmp
 USER ot
 ENTRYPOINT ["/usr/local/bin/portable-opentunnel"]
