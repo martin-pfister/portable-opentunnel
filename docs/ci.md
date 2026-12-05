@@ -1,8 +1,9 @@
 # Build, CI, and releases
 
 See the [CI runs](https://github.com/martin-pfister/portable-opentunnel/actions/workflows/ci.yml)
-for current results and [GitHub Releases](https://github.com/martin-pfister/portable-opentunnel/releases)
-for tested Linux x86-64 and ARM64 binaries.
+for current results, [GitHub Releases](https://github.com/martin-pfister/portable-opentunnel/releases)
+for tested Linux x86-64 and ARM64 binaries, and [GHCR](https://github.com/martin-pfister/portable-opentunnel/pkgs/container/portable-opentunnel)
+for multi-arch container images.
 
 ## Build from source
 
@@ -71,7 +72,7 @@ Follow the [SDK upgrade checklist](sdk-upgrades.md) before changing the SDK pin.
 ## What CI checks
 
 [CI](../.github/workflows/ci.yml) runs on pull requests, pushes to `main`,
-and manual dispatches. Its first three jobs run in parallel:
+and manual dispatches. Its jobs:
 
 1. **Quality:** formatting, Clippy with warnings denied, and the committed
    lockfile.
@@ -83,12 +84,23 @@ and manual dispatches. Its first three jobs run in parallel:
 4. **Release:** on pushes to `main` only, once all three pass, publish the
    exact tested packages. A `resolve` job in between records the tested
    packages' artifact IDs for the publishing job.
+5. **Docker build from source:** on pull requests and manual dispatches,
+   builds the [Dockerfile](../Dockerfile)'s source stage and runs the linkage
+   check on the exported binary, so the source build path cannot rot while
+   the image publish path only repackages tested binaries.
+6. **Container images:** on pushes to `main` only, publish the tested
+   packages as images ([below](#container-images)).
 
 Every check job installs the toolchain named in `rust-toolchain.toml`, the
 only place the Rust version is pinned. Actions are pinned to commit SHAs.
-Build and test jobs inherit `contents: read`; only publishing gets
-`contents: write`. It uses the built-in token and does not check out or
-execute repository code. There is no `pull_request_target` trigger.
+Build and test jobs inherit `contents: read`; the release job gets
+`contents: write`, and the container jobs get `packages: write`. The release
+job uses the built-in token and does not check out or execute repository
+code. The `docker-push` job must check out the repository because the
+Dockerfile is part of the build context; it executes only the Dockerfile's
+fixed instructions against checksum-verified tested packages, and keeps its
+verification steps inline like the release job does. There is no
+`pull_request_target` trigger.
 
 ## How the tests run
 
@@ -134,3 +146,33 @@ can leave gaps. The published binary reports its release tag in `--version`
 There is no Cargo package version to maintain. Reruns can finish a draft but
 do not replace a published release. An older build finishing late does not
 replace a newer numbered release as Latest.
+
+## Container images
+
+On pushes to `main`, the docker jobs publish the tested packages as
+container images to
+[GHCR](https://github.com/martin-pfister/portable-opentunnel/pkgs/container/portable-opentunnel);
+[docs/docker.md](docker.md) describes the tags and compose usage.
+
+`docker-push` runs one leg per supported architecture, each on a native
+runner of that architecture so no QEMU is involved. A leg repeats the release
+job's verification (package file set, archive checksum, and metadata) for its
+target, unpacks the tested binary into the build context, and builds a
+single-platform image whose only instructions copy that binary onto Alpine.
+It pushes `build-<number>-x86_64` / `build-<number>-aarch64` and smoke-tests
+the pushed image by digest on the native runner: `--version` must report the
+same build ID the test job baked into the binary, `url` on empty state must
+exit 3, and a fresh named volume must be writable by the image's default
+user.
+
+`docker-manifest` merges the architecture tags with
+`docker buildx imagetools create` into the multi-arch `build-<number>` tag
+and, unless a newer build already owns it, `latest` — the same
+older-build-guard the release job applies to Latest. The job joins its own
+publish queue, so an older build finishing late cannot race a newer one for
+`latest`. The image therefore contains exactly the tested, checksum-verified
+binary, byte-for-byte the same as the release assets.
+
+A GHCR package created with the workflow token starts private. After the
+first publish, flip the package to public once in the repository's package
+settings.

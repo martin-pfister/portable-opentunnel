@@ -1,0 +1,16 @@
+# Version-control and CI state never belong in a build context.
+.git/
+.github/
+.opencode/
+
+# Local build output. The tested binary that CI unpacks into the context root
+# is NOT excluded: the Dockerfile's tested stage copies it from there.
+target/
+dist/
+.ci-out/
+
+# Not needed by either build path.
+docs/
+scripts/
+tests/
+deny.toml
