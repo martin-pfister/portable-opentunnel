@@ -7,22 +7,22 @@
 # Usage: verify-package.sh <artifact-dir>
 #
 # <artifact-dir> is a directory as actions/download-artifact extracts it
-# without merge-multiple, named after the artifact:
-#   portable-opentunnel-<build>-<target>-attempt-<n>
+# without merge-multiple, named after the artifact: package-<target>.
 #
 # Checks:
-#   - the name carries this build's ID, a supported target, and an attempt
+#   - the name carries a supported target
 #   - the directory holds exactly the archive, its checksum, and the metadata
 #     that package-artifact.sh writes for that target
 #   - the archive matches its checksum
-#   - the metadata names this build, commit, run, the attempt from the
-#     directory name, the target, the archive and its digest, and static
-#     linkage
+#   - the metadata names this build, commit, and run, an attempt of this run
+#     up to the current one (a leg that was not re-run keeps its earlier
+#     package), the target, the archive and its digest, and static linkage
 #
 # Reads from the environment (all set in CI):
 #   PORTABLE_OPENTUNNEL_BUILD_ID  the build ID, such as build-42
 #   RELEASE_TARGETS               space-separated supported target triples
 #   GITHUB_SHA, GITHUB_RUN_ID     the accepted commit and this run
+#   GITHUB_RUN_ATTEMPT            this run's current attempt
 set -euo pipefail
 
 dir=${1:?usage: verify-package.sh <artifact-dir>}
@@ -31,6 +31,7 @@ tag=${PORTABLE_OPENTUNNEL_BUILD_ID:?PORTABLE_OPENTUNNEL_BUILD_ID is required}
 : "${RELEASE_TARGETS:?RELEASE_TARGETS is required}"
 : "${GITHUB_SHA:?GITHUB_SHA is required}"
 : "${GITHUB_RUN_ID:?GITHUB_RUN_ID is required}"
+: "${GITHUB_RUN_ATTEMPT:?GITHUB_RUN_ATTEMPT is required}"
 
 fail() {
   echo "verify-package: $*" >&2
@@ -40,10 +41,8 @@ fail() {
 [[ -d $dir ]] || fail "not a directory: $dir"
 name=$(basename -- "$dir")
 
-rest=${name#"portable-opentunnel-$tag-"}
-attempt=${rest##*-attempt-}
-target=${rest%-attempt-*}
-if [[ $rest == "$name" || $target == "$rest" || ! $attempt =~ ^[0-9]+$ ]]; then
+target=${name#package-}
+if [[ $target == "$name" ]]; then
   fail "unexpected artifact directory: $name"
 fi
 case " $RELEASE_TARGETS " in
@@ -72,7 +71,7 @@ if [[ $expected_files != "$actual_files" ]]; then
   exit 1
 fi
 
-echo "verify-package: verifying $name ($target, attempt $attempt)" >&2
+echo "verify-package: verifying $name" >&2
 # Compare the digest, not sha256sum's full output: the stored checksum names
 # the archive as package-artifact.sh wrote it, while the recomputed line
 # carries this directory's path.
@@ -83,11 +82,12 @@ fi
 
 # -s with length == 1 rejects a metadata file holding more than one document.
 if ! jq -se --arg tag "$tag" --arg sha "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" \
-  --arg attempt "$attempt" --arg target "$target" --arg archive "$archive" \
-  --arg digest "$digest" \
+  --argjson current "$GITHUB_RUN_ATTEMPT" --arg target "$target" \
+  --arg archive "$archive" --arg digest "$digest" \
   'length == 1
    and (.[0] | .version == $tag and .commit == $sha and .run_id == $run
-        and .run_attempt == $attempt and .target == $target
+        and (.run_attempt | test("^[1-9][0-9]*$"))
+        and (.run_attempt | tonumber) <= $current and .target == $target
         and .archive == $archive and .archive_sha256 == $digest
         and .linked == "static")' \
   "$dir/$metadata" >/dev/null; then
