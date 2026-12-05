@@ -26,31 +26,65 @@ services:
 
   tunnel:
     image: ghcr.io/martin-pfister/portable-opentunnel:latest
-    command: up web=app:3000 --dir /state
+    command: up app:3000 --dir /state
     volumes:
       - tunnel-state:/state
-    stop_grace_period: 30s
+    restart: unless-stopped
 
 volumes:
   tunnel-state:
 ```
 
-- The URLs are printed on stdout: `docker compose logs -f tunnel`.
 - `command` accepts any [subcommand](operations.md#commands); a bare container
   prints `--help`.
 - No ports need publishing: the container only makes outbound connections.
-- `stop_grace_period` should exceed `--shutdown-timeout` (default 15 seconds)
-  so the URL's deletion finishes before Docker kills the container.
-- `docker compose stop` sends SIGTERM; the binary cleans up and exits 143.
+- `docker compose stop` sends SIGTERM; `up` closes the tunnel, keeps the URL,
+  and exits 143. The default stop timeout is enough, as nothing is deleted.
+- `restart: unless-stopped` brings the tunnel back with the same URL after a
+  reboot or a fatal tunnel error (exit status 1).
+- For several services, add one tunnel service per service, each with its own
+  volume, so each gets its own random URL.
+
+Use `up`, not `ephemeral`, here: `ephemeral` deletes its URL on every exit, so
+each restart would produce a new one.
+
+## The URL
+
+`up` creates the URL on its first start and saves it, with the credentials
+that control it, in the `/state` volume. Later starts reuse it, so the URL
+stays the same across restarts, `docker compose down`/`up`, and image updates.
+It changes only if the volume is removed.
+
+```sh
+# Print the URL of the running tunnel:
+docker compose exec tunnel portable-opentunnel url --dir /state
+
+# Print it while the tunnel is stopped (exit status 3 if there is none yet):
+docker compose run --rm --no-deps tunnel url --dir /state
+
+# Create the URL before the first start, for example to configure the app:
+docker compose run --rm --no-deps tunnel init --dir /state
+```
+
+`url` reads the volume only and works offline. The URL is also printed on
+stdout each time the tunnel connects: `docker compose logs tunnel`.
+
+To retire the URL, delete it at the service before removing the volume;
+otherwise it stays registered with no credentials left to delete it:
+
+```sh
+docker compose stop tunnel
+docker compose run --rm --no-deps tunnel delete --dir /state
+docker compose down -v
+```
 
 ## Targeting services
 
 The tunnel connects to its targets from inside the tunnel container, so
 `127.0.0.1` is the container itself, not your host or another service.
 
-- **Another compose service:** target it by service name, such as `app:3000`
-  or the named route `web=app:3000`. The static binary resolves names through
-  Docker's embedded DNS.
+- **Another compose service:** target it by service name, such as `app:3000`.
+  The static binary resolves names through Docker's embedded DNS.
 - **A service on the same host, outside compose:** use `host.docker.internal`
   together with `extra_hosts: ["host.docker.internal:host-gateway"]`, or run
   with `network_mode: host` and use a loopback address.
@@ -59,9 +93,9 @@ The tunnel connects to its targets from inside the tunnel container, so
 
 ## State directory
 
-`--dir` must point at a persisted location, or the URL's credentials are lost
-with the container and the URL can only be deleted by [retrying the printed
-command](operations.md#recovery).
+`--dir` must point at a persisted location. Otherwise every new container
+creates a new URL, and the credentials of the old one are lost with its
+container, so it [can no longer be deleted](operations.md#recovery).
 
 - **Named volumes** (as above) work without configuration: `/state` is owned
   by the image's default user, and Docker initializes a fresh named volume
