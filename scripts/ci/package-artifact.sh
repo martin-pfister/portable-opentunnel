@@ -7,7 +7,9 @@
 # Usage:
 #   package-artifact.sh --binary PATH --target TRIPLE --outdir DIR
 #
-# The release target is x86_64-unknown-linux-musl.
+# The release targets and their published archive names:
+#   x86_64-unknown-linux-musl   -> portable-opentunnel-linux-x86_64
+#   aarch64-unknown-linux-musl  -> portable-opentunnel-linux-aarch64
 # The build version comes from PORTABLE_OPENTUNNEL_BUILD_ID (default: dev).
 # Other metadata comes from GITHUB_SHA (fallback: git rev-parse HEAD) and
 # GITHUB_RUN_ID / GITHUB_RUN_ATTEMPT (empty outside CI).
@@ -34,10 +36,13 @@ done
 [[ -n $binary ]] || { echo "package-artifact: --binary is required" >&2; exit 2; }
 [[ -n $target ]] || { echo "package-artifact: --target is required" >&2; exit 2; }
 [[ -n $outdir ]] || { echo "package-artifact: --outdir is required" >&2; exit 2; }
-[[ $target == x86_64-unknown-linux-musl ]] || {
-  echo "package-artifact: unsupported release target: $target" >&2
-  exit 2
-}
+case $target in
+  # The published asset name derives from the target triple. Keep this mapping
+  # in step with the release job's expected stems in .github/workflows/ci.yml.
+  x86_64-unknown-linux-musl) arch=x86_64 ;;
+  aarch64-unknown-linux-musl) arch=aarch64 ;;
+  *) echo "package-artifact: unsupported release target: $target" >&2; exit 2 ;;
+esac
 [[ -f $binary ]] || { echo "package-artifact: missing binary: $binary" >&2; exit 1; }
 
 commit=${GITHUB_SHA:-}
@@ -47,7 +52,7 @@ fi
 [[ -n $commit ]] || commit=unknown
 
 name=portable-opentunnel
-archive="$name-linux-x86_64"
+archive="$name-linux-$arch"
 size=$(stat -c '%s' "$binary")
 
 mkdir -p "$outdir"

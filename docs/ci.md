@@ -2,19 +2,26 @@
 
 See the [CI runs](https://github.com/martin-pfister/portable-opentunnel/actions/workflows/ci.yml)
 for current results and [GitHub Releases](https://github.com/martin-pfister/portable-opentunnel/releases)
-for tested Linux x86-64 binaries.
+for tested Linux x86-64 and ARM64 binaries.
 
 ## Build from source
 
 Use the Rust toolchain pinned in [`rust-toolchain.toml`](../rust-toolchain.toml).
 Install a musl C compiler (`musl-tools` on Debian/Ubuntu) for `ring` and
-Binutils for the linkage check.
+Binutils for the linkage check. On x86-64 hardware, `musl-tools` provides the
+x86-64 target; the ARM64 target needs ARM64 hardware or a cross musl toolchain
+such as [`musl.cc`'s aarch64-linux-musl-cross](https://musl.cc/) with
+`CC_aarch64_unknown_linux_musl` pointing at its compiler.
 
 ```bash
-rustup target add x86_64-unknown-linux-musl
+# x86-64:
+MUSL_TARGET=x86_64-unknown-linux-musl
 . scripts/ci/musl-env.sh
-cargo build --release --locked --target x86_64-unknown-linux-musl
-scripts/ci/check-static-elf.sh target/x86_64-unknown-linux-musl/release/portable-opentunnel
+cargo build --release --locked --target "$MUSL_TARGET"
+scripts/ci/check-static-elf.sh "target/$MUSL_TARGET/release/portable-opentunnel"
+
+# ARM64 (same commands with MUSL_TARGET=aarch64-unknown-linux-musl and a
+# matching musl compiler installed).
 ```
 
 The linkage check verifies that the binary has no dynamic loader or
@@ -64,9 +71,11 @@ and manual dispatches. Its first three jobs run in parallel:
    lockfile.
 2. **Dependencies:** the `cargo-deny` gate.
 3. **Tests:** build the static release binary, verify its linkage, and run
-   [the tests](#how-the-tests-run) against it.
+   [the tests](#how-the-tests-run) against it. A matrix runs the same job per
+   supported target, each on a native runner of its architecture
+   (`ubuntu-24.04-arm` for ARM64), so the tests execute the actual binary.
 4. **Release:** on pushes to `main` only, once all three pass, publish the
-   exact tested package.
+   exact tested packages.
 
 Every job installs the toolchain named in `rust-toolchain.toml`, the only
 place the Rust version is pinned. Actions are pinned to commit SHAs. Build and
@@ -94,18 +103,23 @@ Two variables control the tests:
   `/etc/hosts`, to test a target given by a hostname other than `localhost`.
   CI sets it; when unset, that test is skipped.
 
+`MUSL_TARGET` selects the build target (default `x86_64-unknown-linux-musl`).
+The tests run target binaries directly, so cross targets need emulation.
+
 ## Automatic releases on `main`
 
-On pushes to `main`, the test job packages the tested binary as
-`portable-opentunnel-linux-x86_64.tar.gz`, alongside
-`portable-opentunnel-linux-x86_64.tar.gz.sha256`. These two public asset names
-stay the same across releases; the build number is in the release tag.
+On pushes to `main`, the test job packages the tested binary for each target:
+`portable-opentunnel-linux-x86_64.tar.gz` and
+`portable-opentunnel-linux-aarch64.tar.gz`, each alongside
+`<archive>.tar.gz.sha256`. These public asset names stay the same across
+releases; the build number is in the release tag.
 
-The publishing job downloads the tested package by artifact ID and verifies
-the checksum and internal `portable-opentunnel-linux-x86_64.metadata.json`.
-It tags the tested commit as `build-<number>` and publishes after uploading
-the archive and checksum. The Actions artifact, including the metadata,
-expires after 30 days; the release assets do not share that retention limit.
+The publishing job downloads the tested packages from the matrix artifacts and
+verifies, for each target, the checksum and the internal
+`portable-opentunnel-linux-<arch>.metadata.json`. It tags the tested commit as
+`build-<number>` and publishes after uploading every archive and checksum. The
+Actions artifacts, including the metadata, expire after 30 days; the release
+assets do not share that retention limit.
 
 Build numbers come from `github.run_number`, so failed and non-release runs
 can leave gaps. The published binary reports its release tag in `--version`
