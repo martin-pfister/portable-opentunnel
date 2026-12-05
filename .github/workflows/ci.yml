@@ -1,10 +1,11 @@
 name: CI
 
-# Every push to main publishes a numbered GitHub Release and multi-arch
-# container images to GHCR once format, Clippy, dependency, and test checks
-# pass. The checks run in parallel; the publishing jobs (release and images)
-# wait for all of them. Pull requests run the checks plus
-# Docker image builds of both Dockerfile paths, each smoke-tested.
+# Every push to main that changes more than documentation publishes a
+# numbered GitHub Release and multi-arch container images to GHCR once lint,
+# format, Clippy, dependency, and test checks pass. The checks run in
+# parallel; the release waits for all of them, and the image tags wait for
+# the release. Pull requests run the checks plus Docker image builds of both
+# Dockerfile paths, each smoke-tested.
 #
 # Security posture:
 #   - No `pull_request_target`. Pull request code never sees secrets.
@@ -23,6 +24,12 @@ on:
   pull_request:
   push:
     branches: [main]
+    # Documentation cannot change the binary or the image, so a docs-only
+    # push neither re-runs the checks its pull request passed nor publishes
+    # an identical build. A manual dispatch still runs everything.
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
   workflow_dispatch:
 
 permissions:
@@ -41,6 +48,11 @@ env:
         && format('build-{0}', github.run_number) || 'dev' }}
   # Advisory/lint tool versions, pinned like the actions.
   CARGO_DENY_VERSION: "0.21.0"
+  SHELLCHECK_VERSION: "0.11.0"
+  ACTIONLINT_VERSION: "1.7.12"
+  # SHA-256 of actionlint_<version>_linux_amd64.tar.gz from the release's
+  # checksums file; update it together with the version.
+  ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
   CARGO_INCREMENTAL: "0"
   # The supported release targets. Keep in step with the test job's matrix
   # entries, package-artifact.sh's target check, and deny.toml's graph targets,
@@ -49,7 +61,7 @@ env:
 
 jobs:
   quality:
-    name: Format, Clippy, lockfile
+    name: Lint, format, Clippy, lockfile
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -72,6 +84,33 @@ jobs:
           set -euo pipefail
           git ls-files --error-unmatch Cargo.lock >/dev/null
           cargo metadata --locked --format-version 1 >/dev/null
+
+      - name: Install shellcheck
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: shellcheck@${{ env.SHELLCHECK_VERSION }}
+
+      - name: Install actionlint
+        # Not available through install-action; the release tarball is
+        # checked against the pinned digest before it runs.
+        run: |
+          set -euo pipefail
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLo "$RUNNER_TEMP/$archive" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/$archive"
+          echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Lint the workflow and CI scripts
+        # The publishing jobs only run on main, so this is where a pull
+        # request finds mistakes in them. actionlint also runs shellcheck on
+        # every run block. It does not know concurrency's queue key yet
+        # (rhysd/actionlint#657), which GitHub accepts.
+        run: |
+          set -euo pipefail
+          actionlint -ignore 'unexpected key "queue" for "concurrency" section'
+          shellcheck scripts/ci/*.sh
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -453,6 +492,9 @@ jobs:
           provenance: false
           sbom: false
           push: true
+        env:
+          # The build record artifact adds nothing to the job summary here.
+          DOCKER_BUILD_RECORD_UPLOAD: false
 
       - name: Smoke-test the pushed image
         # By digest, on this runner's native architecture, so the image
@@ -464,7 +506,9 @@ jobs:
 
   docker-manifest:
     name: Publish multi-arch image tags to GHCR
-    needs: [quality, dependencies, docker-push]
+    # After the release, so every image tag has its GitHub Release and the
+    # latest tag can follow the Release's Latest flag exactly.
+    needs: [release, docker-push]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -500,24 +544,14 @@ jobs:
           for target in "${targets[@]}"; do
             sources+=("$IMAGE:$tag-${target%%-*}")
           done
-          # Keep in step with the release job's Latest guard: an older build
-          # finishing late must not move the latest tag backwards.
-          latest=
-          if ! current=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>&1); then
-            if [[ "$current" != *"(HTTP 404)"* ]]; then
-              printf '%s\n' "$current" >&2
-              exit 1
-            fi
-          else
-            latest=$current
-          fi
-          push_latest=true
-          if [[ "$latest" =~ ^build-([1-9][0-9]*)$ ]] && (( BASH_REMATCH[1] > GITHUB_RUN_NUMBER )); then
-            push_latest=false
-            echo "docker-manifest: latest stays on $latest; not tagging latest with $tag"
-          fi
+          # The release job has published this build and decided whether it
+          # is Latest; an older build finishing late is not. The latest tag
+          # follows that decision, so it never moves backwards either.
+          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name')
           tags=(-t "$IMAGE:$tag")
-          if [[ "$push_latest" == true ]]; then
+          if [[ "$latest" == "$tag" ]]; then
             tags+=(-t "$IMAGE:latest")
+          else
+            echo "docker-manifest: the Latest release is $latest; not tagging latest with $tag"
           fi
           docker buildx imagetools create "${tags[@]}" "${sources[@]}"

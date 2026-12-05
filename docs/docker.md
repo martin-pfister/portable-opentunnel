@@ -11,7 +11,7 @@ ships.
 
 | Tag | Meaning |
 | --- | --- |
-| `latest` | Newest successful build; only moves forward, like the Releases' Latest |
+| `latest` | The build of the Latest GitHub Release; only moves forward |
 | `build-42` | One automated build, both architectures in one manifest |
 | `build-42-x86_64`, `build-42-aarch64` | One architecture only |
 
