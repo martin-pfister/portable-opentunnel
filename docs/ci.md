@@ -82,8 +82,7 @@ and manual dispatches. Its jobs:
    supported target, each on a native runner of its architecture
    (`ubuntu-24.04-arm` for ARM64), so the tests execute the actual binary.
 4. **Release:** on pushes to `main` only, once all three pass, publish the
-   exact tested packages. A `resolve` job in between records the tested
-   packages' artifact IDs for the publishing job.
+   exact tested packages.
 5. **Docker image build and smoke test:** on pull requests and manual
    dispatches, builds the [Dockerfile](../Dockerfile)'s image from source,
    checks the source-built binary's linkage, then feeds that binary through
@@ -135,10 +134,16 @@ On pushes to `main`, the test job packages the tested binary for each target:
 `<archive>.sha256`. These public asset names stay the same across
 releases; the build number is in the release tag.
 
+Each leg uploads its package as the Actions artifact `package-<target>`. A
+re-run of a leg replaces its artifact, and a leg that is not re-run keeps its
+earlier one, so a partial re-run (for example, only a failed ARM64 leg) can
+still publish both targets.
+
 The publishing job downloads the tested packages from the matrix artifacts and
 verifies, for each target, the file set, the checksum, and the internal
 `portable-opentunnel-linux-<arch>.metadata.json` (build, commit, run, attempt,
-target, digest) with [`verify-package.sh`](../scripts/ci/verify-package.sh). It tags the tested commit as
+target, digest) with [`verify-package.sh`](../scripts/ci/verify-package.sh).
+It tags the tested commit as
 `build-<number>` and publishes after uploading every archive and checksum. The
 Actions artifacts, including the metadata, expire after 30 days; the release
 assets do not share that retention limit.

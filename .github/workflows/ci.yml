@@ -2,8 +2,8 @@ name: CI
 
 # Every push to main publishes a numbered GitHub Release and multi-arch
 # container images to GHCR once format, Clippy, dependency, and test checks
-# pass. The checks run in parallel; the publishing chain (resolve, then
-# release and images) waits for the tests. Pull requests run the checks plus
+# pass. The checks run in parallel; the publishing jobs (release and images)
+# wait for all of them. Pull requests run the checks plus
 # Docker image builds of both Dockerfile paths, each smoke-tested.
 #
 # Security posture:
@@ -108,7 +108,7 @@ jobs:
     strategy:
       fail-fast: false
       # Keep the entries in step with the RELEASE_TARGETS workflow variable,
-      # which the resolve and release jobs loop over.
+      # which the release and docker-manifest jobs loop over.
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
@@ -172,79 +172,24 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          # One artifact per matrix leg. The name carries the build ID and the
-          # run attempt; the resolve job finds this attempt's uploads by it,
-          # and retrying only the release job keeps working through it.
-          name: >-
-            portable-opentunnel-${{ env.PORTABLE_OPENTUNNEL_BUILD_ID }}-${{ matrix.target }}-attempt-${{ github.run_attempt }}
+          # One artifact per target, named package-<target>; each has exactly
+          # one writer, this matrix leg. A re-run of the leg replaces it
+          # (overwrite), so the run always holds each target's most recently
+          # tested package, and a leg that is not re-run keeps its earlier
+          # one. The publishing jobs download every package-* artifact.
+          name: package-${{ matrix.target }}
           path: .ci-out/dist/*
           if-no-files-found: error
+          overwrite: true
           retention-days: 30
-
-  resolve:
-    name: Resolve tested package artifacts
-    needs: [test]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    # Matrix job outputs overwrite each other, so the artifact IDs of all legs
-    # are collected here in one place, per target. A retry of only the release
-    # job does not re-run this job: its outputs, and thereby the tested
-    # packages, stay those of the accepted attempt.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      artifact-ids: ${{ steps.resolve.outputs.artifact-ids }}
-    steps:
-      - name: Resolve the artifact IDs of each target's tested package
-        id: resolve
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          read -ra targets <<<"$RELEASE_TARGETS"
-          # Artifact names carry the build ID, the target, and the attempt:
-          # portable-opentunnel-<build>-<target>-attempt-<n>. A failed leg
-          # retries under a new attempt while earlier attempts stay listed on
-          # the run, so for each supported target this takes the artifact with
-          # the highest attempt number: that target's most recently tested
-          # package, from its own attempt. Every part of the name is fixed
-          # text and GitHub-generated numbers, safe to embed in the jq program.
-          ids=()
-          for target in "${targets[@]}"; do
-            prefix="portable-opentunnel-${PORTABLE_OPENTUNNEL_BUILD_ID}-${target}-attempt-"
-            # jq prints the attempt number and the artifact id as two bare
-            # numbers per match; bare numbers are unaffected by jq's raw-output
-            # flag. paste pairs them, and since --paginate output stays per
-            # page, the newest attempt is selected here rather than in jq.
-            pairs=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/artifacts" \
-              --paginate \
-              --jq '.artifacts[]
-                      | select((.name | startswith("'"$prefix"'"))
-                          and (.expired | not))
-                      | ((.name | split("'"$prefix"'")[1]) | tonumber), .id' \
-              | paste - -)
-            if [[ -z $pairs ]]; then
-              echo "resolve: no package artifact for $target" >&2
-              exit 1
-            fi
-            newest=$(printf '%s\n' "$pairs" | sort -rn | head -1)
-            attempt=${newest%$'\t'*}
-            id=${newest#*$'\t'}
-            echo "resolve: $target attempt $attempt -> artifact $id"
-            ids+=("$id")
-          done
-          (IFS=,; echo "artifact-ids=${ids[*]}" >> "$GITHUB_OUTPUT")
 
   release:
     name: Publish main build to GitHub Releases
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    # The resolve job waits for the test job, which uploads the packages
-    # without waiting for the other checks; this job must wait for that chain,
-    # or a license or advisory failure could still be published.
-    needs: [quality, dependencies, resolve]
+    # The test job uploads the packages without waiting for the other checks;
+    # this job must wait for all of them, or a license or advisory failure
+    # could still be published.
+    needs: [quality, dependencies, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -265,12 +210,13 @@ jobs:
       - name: Download the tested packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          # One artifact per matrix target. Without merge-multiple each one is
+          # One artifact per target. Without merge-multiple each one is
           # extracted into its own subdirectory named after the artifact; the
           # publish step verifies every package inside its own directory. The
-          # IDs come from the resolve job; retrying only this job uses the
-          # tested packages of the accepted attempt.
-          artifact-ids: ${{ needs.resolve.outputs.artifact-ids }}
+          # token makes the action list the run's artifacts through the REST
+          # API, which includes those uploaded by earlier attempts, so a
+          # partial re-run still finds the legs it did not repeat.
+          pattern: package-*
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
           path: ${{ runner.temp }}/release
@@ -285,8 +231,8 @@ jobs:
           tag="$PORTABLE_OPENTUNNEL_BUILD_ID"
           read -ra targets <<<"$RELEASE_TARGETS"
 
-          # The downloader extracts each requested artifact into a directory
-          # named after it: portable-opentunnel-<build>-<target>-attempt-<n>.
+          # The downloader extracts each artifact into a directory named after
+          # it: package-<target>.
           # Exactly one directory per supported target must be present; the
           # shared script verifies each one and names its target. The asset
           # names stay stable across releases; the build number is in the tag.
@@ -417,7 +363,7 @@ jobs:
 
   docker-push:
     name: Docker image from the tested binary (linux/${{ matrix.arch }})
-    needs: [quality, dependencies, resolve]
+    needs: [quality, dependencies, test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     # Each leg builds its architecture's image on a native runner, so the
     # build copies files only and the smoke test runs the real binary without
@@ -458,9 +404,8 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           # Every target's package; each leg verifies and unpacks its own.
-          # The IDs come from the resolve job, so retrying this job uses the
-          # tested packages of the accepted attempt.
-          artifact-ids: ${{ needs.resolve.outputs.artifact-ids }}
+          # Listed through the REST API like in the release job.
+          pattern: package-*
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
           path: ${{ runner.temp }}/packages
@@ -471,15 +416,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/packages"
-          shopt -s nullglob
-          artifact_dirs=("portable-opentunnel-$PORTABLE_OPENTUNNEL_BUILD_ID-$MUSL_TARGET-attempt-"*/)
-          shopt -u nullglob
-          if (( ${#artifact_dirs[@]} != 1 )); then
-            echo "docker-push: expected one package directory for $MUSL_TARGET, found ${#artifact_dirs[@]}:" >&2
-            printf '  %s\n' "${artifact_dirs[@]:-none}" >&2
-            exit 1
-          fi
-          dir=${artifact_dirs[0]%/}
+          dir="package-$MUSL_TARGET"
           target=$("$GITHUB_WORKSPACE/scripts/ci/verify-package.sh" "$dir")
           if [[ $target != "$MUSL_TARGET" ]]; then
             echo "docker-push: $dir holds $target, not $MUSL_TARGET" >&2
