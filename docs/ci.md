@@ -72,10 +72,15 @@ Follow the [SDK upgrade checklist](sdk-upgrades.md) before changing the SDK pin.
 ## What CI checks
 
 [CI](../.github/workflows/ci.yml) runs on pull requests, pushes to `main`,
-and manual dispatches. Its jobs:
+and manual dispatches. A push to `main` that only changes Markdown files or
+`LICENSE` does not run CI, so it publishes nothing: its pull request already
+passed, and the binary cannot have changed. Its jobs:
 
-1. **Quality:** formatting, Clippy with warnings denied, and the committed
-   lockfile.
+1. **Quality:** [actionlint](https://github.com/rhysd/actionlint) on the
+   workflow (including shellcheck on every `run` block), shellcheck on
+   `scripts/ci`, formatting, Clippy with warnings denied, and the committed
+   lockfile. Linting matters most for the publishing jobs, which only run on
+   `main`.
 2. **Dependencies:** the `cargo-deny` gate.
 3. **Tests:** build the static release binary, verify its linkage, and run
    [the tests](#how-the-tests-run) against it. A matrix runs the same job per
@@ -173,13 +178,14 @@ by digest on the native runner: `--version` must report the same build ID the
 test job baked into the binary, `url` on empty state must exit 3, and a fresh
 named volume must be writable by the image's default user.
 
-`docker-manifest` merges the architecture tags with
+`docker-manifest` runs after the release job, so every image tag has its
+GitHub Release. It merges the architecture tags with
 `docker buildx imagetools create` into the multi-arch `build-<number>` tag
-and, unless a newer build already owns it, `latest` — the same
-older-build-guard the release job applies to Latest. The job joins its own
-publish queue, so an older build finishing late cannot race a newer one for
-`latest`. The image therefore contains exactly the tested, checksum-verified
-binary, byte-for-byte the same as the release assets.
+and, if this build is the Latest release, `latest`. The release job already
+keeps an older build finishing late from becoming Latest, so the `latest`
+image tag never moves backwards either. The job joins its own publish queue.
+The image contains exactly the tested, checksum-verified binary,
+byte-for-byte the same as the release assets.
 
 A GHCR package created with the workflow token starts private. After the
 first publish, flip the package to public once in the repository's package

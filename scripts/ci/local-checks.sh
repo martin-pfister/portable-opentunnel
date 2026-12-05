@@ -5,10 +5,12 @@
 # Usage: scripts/ci/local-checks.sh [--no-musl]
 #
 # What it runs:
-#   1. cargo fmt --check
-#   2. cargo clippy --all-targets --locked -- -D warnings
-#   3. cargo deny check (dependency licenses, advisories, sources, bans)
-#   4. scripts/ci/test-static.sh: the static release build, the test suite
+#   1. actionlint and shellcheck, when installed (skipped with a notice
+#      otherwise; CI always runs them)
+#   2. cargo fmt --check
+#   3. cargo clippy --all-targets --locked -- -D warnings
+#   4. cargo deny check (dependency licenses, advisories, sources, bans)
+#   5. scripts/ci/test-static.sh: the static release build, the test suite
 #      against it, and the CLI contract, exactly as CI runs them.
 #      With --no-musl, plain `cargo test` on the host target instead.
 set -euo pipefail
@@ -21,7 +23,7 @@ run_musl=1
 for arg in "$@"; do
   case $arg in
     --no-musl) run_musl=0 ;;
-    -h|--help) sed -n '2,13p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,15p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "local-checks: unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
@@ -31,6 +33,19 @@ step() { printf '\n=== %s ===\n' "$1"; }
 step "rustc and cargo versions"
 rustc --version
 cargo --version
+
+step "workflow and script lint"
+if command -v actionlint >/dev/null 2>&1; then
+  # See the lint step in .github/workflows/ci.yml for the ignored message.
+  actionlint -ignore 'unexpected key "queue" for "concurrency" section'
+else
+  echo "local-checks: actionlint not installed; skipping (CI runs it)" >&2
+fi
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck scripts/ci/*.sh
+else
+  echo "local-checks: shellcheck not installed; skipping (CI runs it)" >&2
+fi
 
 step "format"
 cargo fmt --all --check
