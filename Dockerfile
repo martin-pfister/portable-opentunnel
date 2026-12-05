@@ -4,13 +4,14 @@
 # Two ways to supply the binary:
 #
 #   - source (default): compiles the release build with the exact toolchain
-#     pinned in rust-toolchain.toml. Used for local builds and by CI's
-#     "Docker build from source" check, which also runs the linkage check on
-#     the exported binary.
+#     pinned in rust-toolchain.toml. Used for local builds.
 #   - tested: takes the binary from the build context root. CI's docker-push
 #     job unpacks the checksum-verified tested package there, so the
 #     published image contains exactly the binary the test job tested — the
 #     same contract the release job applies to the GitHub Release assets.
+#
+# CI's pull request check builds and smoke-tests the image both ways, feeding
+# the source-built binary to the tested path, and checks the binary's linkage.
 #
 # The selection is BINARY_SOURCE, a global-scope ARG that names the stage to
 # build from, because COPY --from does not expand variables.
@@ -21,7 +22,6 @@
 #
 # BUILD_ID stamps --version (default dev); COMMIT lands in an OCI label.
 
-ARG ALPINE_VERSION=3.25
 ARG BINARY_SOURCE=source
 
 FROM rust:1-alpine AS source
@@ -60,7 +60,8 @@ COPY --from=source /out/portable-opentunnel /portable-opentunnel
 # stage below; with the default this reuses the source stage as-is.
 FROM ${BINARY_SOURCE} AS selected
 
-FROM alpine:${ALPINE_VERSION} AS runtime
+# A literal tag, not an ARG, so Dependabot can propose Alpine updates.
+FROM alpine:3.25 AS runtime
 ARG BUILD_ID=dev
 ARG COMMIT=unknown
 LABEL org.opencontainers.image.title="portable-opentunnel" \
