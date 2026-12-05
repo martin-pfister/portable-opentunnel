@@ -31,8 +31,7 @@ docker pull ghcr.io/martin-pfister/portable-opentunnel:latest
 ```
 
 In a compose setup, run the tunnel as a second service and target your
-application by its service name. The state directory must be a volume so the
-URL survives container replacement:
+application by its service name:
 
 ```yaml
 services:
@@ -41,20 +40,27 @@ services:
 
   tunnel:
     image: ghcr.io/martin-pfister/portable-opentunnel:latest
-    command: up web=app:3000 --dir /state
+    command: up app:3000 --dir /state
     volumes:
-      - tunnel-state:/state
-    # The tunnel deletes the URL on stop; give it time to finish.
-    stop_grace_period: 30s
+      - tunnel-state:/state   # holds the URL; keep it to keep the URL
+    restart: unless-stopped
 
 volumes:
   tunnel-state:
 ```
 
-The URLs appear on stdout: `docker compose logs -f tunnel`. No ports need
-publishing; the container only makes outbound connections. See
-[Docker](docs/docker.md) for tags, reaching services outside compose, and the
-non-root user.
+`up` saves the URL in the volume and never deletes it, so the URL stays the
+same across restarts, `docker compose down`/`up`, and image updates. To print
+it:
+
+```sh
+docker compose exec tunnel portable-opentunnel url --dir /state
+```
+
+It also appears in `docker compose logs tunnel` each time the tunnel connects.
+No ports need publishing; the container only makes outbound connections. See
+[Docker](docs/docker.md) for getting the URL before the first start, deleting
+it, tags, and reaching services outside compose.
 
 ## Quick start: temporary URL
 
@@ -125,8 +131,8 @@ a random part to each name. See [named routes](docs/operations.md#named-routes).
 - `./portable-opentunnel --help` for flags and exit codes.
 - [Operations guide](docs/operations.md): timeouts, exit status, recovery, TLS,
   proxies, and static binary limitations.
-- [Docker guide](docs/docker.md): images, compose setups, and the state
-  directory in containers.
+- [Docker guide](docs/docker.md): images, compose setups, the URL's lifetime,
+  and the state directory in containers.
 - [Slurm example](docs/slurm.md): batch script and signal handling.
 - [Build and CI](docs/ci.md): source build, checks, and artifact validation.
 - [SDK upgrade checklist](docs/sdk-upgrades.md) for maintainers.
