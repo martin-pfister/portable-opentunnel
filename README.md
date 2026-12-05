@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/martin-pfister/portable-opentunnel/actions/workflows/ci.yml/badge.svg)](https://github.com/martin-pfister/portable-opentunnel/actions/workflows/ci.yml)
 
-Expose one local service at a public HTTPS URL through [OpenTunnel](https://opentunnel.xyz).
+Expose local services at public HTTPS URLs through [OpenTunnel](https://opentunnel.xyz).
 The client runs in the foreground without root, systemd, or an installed
 OpenTunnel CLI. It is designed for environments such as cluster batch jobs.
 
@@ -60,6 +60,28 @@ Give concurrent jobs separate directories.
 
 If cleanup fails, the credentials are kept and stderr shows the `delete`
 command to retry with. See [recovery](docs/operations.md#recovery) for details.
+
+## Several services from one tunnel
+
+Name each route with `NAME=TARGET`. Every name gets its own URL under the same
+tunnel, printed one per line in argument order:
+
+```console
+$ ./portable-opentunnel up web=3000 wiki=127.0.0.1:4000 --dir ./my-tunnel
+https://web.abcd1234.opentunnel.xyz
+https://wiki.abcd1234.opentunnel.xyz
+```
+
+To know the URLs before starting, create the tunnel first:
+
+```sh
+./portable-opentunnel init --dir ./my-tunnel          # prints the random URL; not needed here
+./portable-opentunnel url  --dir ./my-tunnel web wiki # prints the named URLs offline
+```
+
+**Named URLs can be guessed**, because the tunnel's hostname appears in public
+certificate logs. Use them for services with their own authentication, or add
+a random part to each name. See [named routes](docs/operations.md#named-routes).
 
 ## More information
 

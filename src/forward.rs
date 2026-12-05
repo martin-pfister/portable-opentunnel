@@ -7,7 +7,7 @@
 //! lock the state directory and commit wrapper metadata (route first)
 //! provision or resume the identity
 //! connect, wait for State::Connected
-//! print the URL on stdout            <- readiness
+//! print the URLs on stdout           <- readiness
 //! forward until a signal or a terminal SDK error
 //! close the tunnel, shut the forwarding runtime down
 //! reusable: keep state    ephemeral: delete remotely, then locally
@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use opentunnel::{Client, Identity, ProvisionStage, Route, Routes, State, Tunnel};
 
 use crate::budget::{self, Budget};
-use crate::cli::Target;
+use crate::cli::RouteSpec;
 use crate::error::{AppError, AppResult};
 use crate::output::{self, Log};
 use crate::redact::Secrets;
@@ -77,11 +77,11 @@ pub fn init(run: &Run<'_>) -> AppResult<String> {
     }
 }
 
-/// Forwards `target` until a signal or a terminal error. Returns warnings.
-pub fn forward(run: &Run<'_>, target: &Target) -> AppResult<Vec<String>> {
+/// Forwards `routes` until a signal or a terminal error. Returns warnings.
+pub fn forward(run: &Run<'_>, routes: &RouteSpec) -> AppResult<Vec<String>> {
     let mut state = run.open()?;
     let budget = Budget::new(run.shutdown_timeout);
-    match block_on(provision_attach_forward(&state, run, target, &budget)) {
+    match block_on(provision_attach_forward(&state, run, routes, &budget)) {
         Ok(Forwarded::Signalled(sig)) => {
             run.log.info(format!("{} received; stopping", sig.name()));
             Ok(finish(&mut state, run, &budget))
@@ -247,7 +247,7 @@ enum Forwarded {
 async fn provision_attach_forward(
     state: &Prepared,
     run: &Run<'_>,
-    target: &Target,
+    routes: &RouteSpec,
     budget: &Budget,
 ) -> AppResult<Forwarded> {
     let client = run.client(state)?;
@@ -258,7 +258,7 @@ async fn provision_attach_forward(
     let secrets = Secrets::from_identity(&identity);
 
     let tunnel = client
-        .connect(layout::PROFILE, routes_for(&state.meta, target))
+        .connect(layout::PROFILE, routes_for(&state.meta, routes))
         .map_err(|error| sdk::sdk_error("starting the bridge", error))?;
 
     // Readiness means attachment, not merely a constructed tunnel.
@@ -278,10 +278,15 @@ async fn provision_attach_forward(
         return Err(error);
     }
 
-    let url = state::route_url(&state.meta.route, &identity.hostname);
-    run.log
-        .info(format!("forwarding to the tunnel; {url} is ready"));
-    output::print_url(&url)?;
+    let urls = route_urls(&state.meta, routes, &identity.hostname);
+    run.log.info(format!(
+        "forwarding to the tunnel; {} ready",
+        match urls.as_slice() {
+            [url] => format!("{url} is"),
+            _ => format!("{} are", urls.join(", ")),
+        }
+    ));
+    output::print_urls(&urls)?;
 
     let end = supervise(&tunnel, &mut listener).await;
     // Shutdown begins now: one budget covers close, runtime teardown, remote
@@ -296,10 +301,32 @@ async fn provision_attach_forward(
     }
 }
 
-fn routes_for(meta: &WrapperMeta, target: &Target) -> Routes {
+/// The routes claimed on attach: the saved random route for a single target,
+/// or exactly the named routes; the random route is not added in named mode.
+fn routes_for(meta: &WrapperMeta, spec: &RouteSpec) -> Routes {
     let mut routes = Routes::new();
-    routes.insert(meta.route.clone(), Route::new(target.to_route_target()));
+    match spec {
+        RouteSpec::Random(target) => {
+            routes.insert(meta.route.clone(), Route::new(target.to_route_target()));
+        }
+        RouteSpec::Named(named) => {
+            for (name, target) in named {
+                routes.insert(name.clone(), Route::new(target.to_route_target()));
+            }
+        }
+    }
     routes
+}
+
+/// The public URLs, in argument order.
+fn route_urls(meta: &WrapperMeta, spec: &RouteSpec, hostname: &str) -> Vec<String> {
+    match spec {
+        RouteSpec::Random(_) => vec![state::route_url(&meta.route, hostname)],
+        RouteSpec::Named(named) => named
+            .iter()
+            .map(|(name, _)| state::route_url(name, hostname))
+            .collect(),
+    }
 }
 
 /// Waits for the first attached state, or a terminal stop.
@@ -373,16 +400,49 @@ async fn close_tunnel(tunnel: Tunnel, budget: Duration) -> Option<String> {
 mod tests {
     use super::*;
 
+    use crate::cli::Target;
+
+    fn meta() -> WrapperMeta {
+        WrapperMeta::new(Mode::Reusable, state::DEFAULT_API.into(), "abc".into())
+    }
+
+    fn loopback(port: u16) -> Target {
+        Target {
+            host: "127.0.0.1".into(),
+            port,
+        }
+    }
+
     #[test]
     fn route_targets_are_scoped_to_the_saved_route() {
-        let meta = WrapperMeta::new(Mode::Reusable, state::DEFAULT_API.into(), "abc".into());
-        let target = Target {
-            host: "127.0.0.1".into(),
-            port: 3000,
-        };
-        let routes = routes_for(&meta, &target);
+        let spec = RouteSpec::Random(loopback(3000));
+        let routes = routes_for(&meta(), &spec);
         assert_eq!(routes.len(), 1);
         let route = routes.get("abc").expect("the saved route is used");
         assert_eq!(route.target, "127.0.0.1:3000");
+        assert_eq!(route_urls(&meta(), &spec, "x.test"), ["https://abc.x.test"]);
+    }
+
+    #[test]
+    fn named_routes_replace_the_saved_route_and_keep_argument_order() {
+        let spec = RouteSpec::Named(vec![
+            ("wiki".into(), loopback(4000)),
+            (
+                "api".into(),
+                Target {
+                    host: "::1".into(),
+                    port: 8080,
+                },
+            ),
+        ]);
+        let routes = routes_for(&meta(), &spec);
+        assert_eq!(routes.len(), 2, "the saved random route is not claimed");
+        assert_eq!(routes["wiki"].target, "127.0.0.1:4000");
+        assert_eq!(routes["api"].target, "[::1]:8080");
+        assert_eq!(
+            route_urls(&meta(), &spec, "x.test"),
+            ["https://wiki.x.test", "https://api.x.test"],
+            "URLs follow the argument order, not the route map's"
+        );
     }
 }

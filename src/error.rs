@@ -5,6 +5,8 @@ use std::io;
 
 pub const SUCCESS: i32 = 0;
 pub const FAILURE: i32 = 1;
+/// Invalid arguments, as clap reports them.
+pub const USAGE: i32 = 2;
 pub const NO_TUNNEL: i32 = 3;
 pub const INTERRUPTED: i32 = 130;
 pub const TERMINATED: i32 = 143;

@@ -3,7 +3,8 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::error::ErrorKind;
+use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use crate::output::Log;
 
@@ -19,16 +20,21 @@ const BUILD_ID: &str = match option_env!("PORTABLE_OPENTUNNEL_BUILD_ID") {
 #[command(
     name = "portable-opentunnel",
     version = BUILD_ID,
-    about = "Expose one local service through OpenTunnel from a foreground process",
-    long_about = "Expose one local service through OpenTunnel.\n\n\
+    about = "Expose local services through OpenTunnel from a foreground process",
+    long_about = "Expose local services through OpenTunnel.\n\n\
         Works without systemd, root, or an installed OpenTunnel CLI, so it also runs inside Slurm jobs.\n\
         The identity and its random route are saved in the state directory, so the public HTTPS URL \
-        stays the same between runs even when the local target changes.",
+        stays the same between runs even when the local target changes.\n\n\
+        To serve several services from one tunnel, give NAME=TARGET arguments instead of one TARGET. \
+        Each is served at https://NAME.<id>.opentunnel.xyz, one URL per line in argument order. \
+        Named URLs are readable and therefore guessable; the random URL of a single TARGET is not.",
     after_help = "EXAMPLES:\n  \
         portable-opentunnel ephemeral 3000\n  \
         portable-opentunnel up 3000 --dir ./my-tunnel\n  \
+        portable-opentunnel up web=3000 wiki=127.0.0.1:4000 --dir ./my-tunnel\n  \
         portable-opentunnel init --dir ./my-tunnel\n  \
         portable-opentunnel url --dir ./my-tunnel\n  \
+        portable-opentunnel url --dir ./my-tunnel web wiki\n  \
         portable-opentunnel delete --dir ./my-tunnel\n\n\
         EXIT STATUS:\n  \
         0 success; 1 operational failure; 2 invalid arguments; 3 no initialized identity;\n  \
@@ -37,6 +43,38 @@ const BUILD_ID: &str = match option_env!("PORTABLE_OPENTUNNEL_BUILD_ID") {
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl Cli {
+    /// Parses the process arguments, exiting with status 2 on invalid input.
+    pub fn parse_valid() -> Self {
+        Self::try_parse_valid(std::env::args_os()).unwrap_or_else(|error| error.exit())
+    }
+
+    /// Parses `args` and applies the rules that span several arguments, which
+    /// clap cannot express.
+    pub fn try_parse_valid<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let cli = Self::try_parse_from(args)?;
+        let (subcommand, checked) = match &cli.command {
+            Command::Up { forward, .. } => ("up", forward.routes().map(drop)),
+            Command::Ephemeral(forward) => ("ephemeral", forward.routes().map(drop)),
+            _ => return Ok(cli),
+        };
+        if let Err(message) = checked {
+            let mut command = Self::command();
+            // Building first gives the subcommand its full usage name.
+            command.build();
+            let command = command
+                .find_subcommand_mut(subcommand)
+                .expect("the subcommand exists");
+            return Err(command.error(ErrorKind::ValueValidation, message));
+        }
+        Ok(cli)
+    }
 }
 
 #[derive(Debug, Args)]
@@ -93,12 +131,31 @@ pub struct ShutdownArgs {
 
 #[derive(Debug, Args)]
 pub struct ForwardArgs {
-    /// Local target: a bare port means 127.0.0.1, or give host:port
-    #[arg(value_name = "TARGET", value_parser = parse_target)]
-    pub target: Target,
+    /// One TARGET for the random URL, or NAME=TARGET per named URL. A target is
+    /// a port (on 127.0.0.1) or host:port
+    #[arg(value_name = "TARGET | NAME=TARGET", required = true, num_args = 1..,
+        value_parser = parse_route_arg)]
+    pub routes: Vec<RouteArg>,
 
     #[command(flatten)]
     pub run: RunArgs,
+}
+
+impl ForwardArgs {
+    /// The routes to forward, after the rules that span several arguments.
+    pub fn routes(&self) -> Result<RouteSpec, String> {
+        RouteSpec::from_args(&self.routes)
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct UrlArgs {
+    #[command(flatten)]
+    pub state: StateArgs,
+
+    /// Print the URL of each named route instead of the random URL
+    #[arg(value_name = "NAME", value_parser = parse_route_name)]
+    pub names: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -119,8 +176,8 @@ pub enum Command {
         #[command(flatten)]
         run: RunArgs,
     },
-    /// Print the saved URL, without any network access
-    Url(StateArgs),
+    /// Print the saved URL, or those of named routes, without any network access
+    Url(UrlArgs),
     /// Delete a saved identity remotely and remove its state
     Delete {
         #[command(flatten)]
@@ -156,6 +213,96 @@ impl std::fmt::Display for Target {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.to_route_target())
     }
+}
+
+/// The most routes one bridge may claim (the protocol's `too_many_routes`).
+pub const MAX_ROUTES: usize = 128;
+
+/// One forwarding argument: `TARGET` or `NAME=TARGET`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteArg {
+    pub name: Option<String>,
+    pub target: Target,
+}
+
+/// What a forwarding command serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteSpec {
+    /// One target at the saved random route.
+    Random(Target),
+    /// Named routes, in argument order.
+    Named(Vec<(String, Target)>),
+}
+
+impl RouteSpec {
+    fn from_args(args: &[RouteArg]) -> Result<Self, String> {
+        let bare = args.iter().filter(|arg| arg.name.is_none()).count();
+        match args {
+            [] => Err("give a TARGET or NAME=TARGET".to_owned()),
+            [RouteArg { name: None, target }] => Ok(Self::Random(target.clone())),
+            _ if bare == args.len() => Err("name each route, e.g. web=3000 wiki=4000".to_owned()),
+            _ if bare > 0 => {
+                Err("use either one TARGET or NAME=TARGET arguments, not both".to_owned())
+            }
+            _ if args.len() > MAX_ROUTES => Err(format!(
+                "at most {MAX_ROUTES} routes can be served at once, but {} were given",
+                args.len()
+            )),
+            _ => {
+                let mut named: Vec<(String, Target)> = Vec::with_capacity(args.len());
+                for RouteArg { name, target } in args {
+                    let name = name.clone().unwrap_or_default();
+                    if named.iter().any(|(existing, _)| *existing == name) {
+                        return Err(format!("route name '{name}' is given twice"));
+                    }
+                    named.push((name, target.clone()));
+                }
+                Ok(Self::Named(named))
+            }
+        }
+    }
+}
+
+/// Parses `TARGET` or `NAME=TARGET`. A target never contains `=`, so the first
+/// `=` always separates the name.
+pub fn parse_route_arg(value: &str) -> Result<RouteArg, String> {
+    match value.split_once('=') {
+        None => Ok(RouteArg {
+            name: None,
+            target: parse_target(value)?,
+        }),
+        Some((name, target)) => Ok(RouteArg {
+            name: Some(parse_route_name(name)?),
+            target: parse_target(target)?,
+        }),
+    }
+}
+
+/// A route name: one DNS label, as the SDK accepts it. The bare tunnel
+/// hostname (`@`) is refused because it appears in public certificate logs.
+pub fn parse_route_name(name: &str) -> Result<String, String> {
+    if name == opentunnel::protocol::names::ROOT_ROUTE {
+        return Err(
+            "route name '@' (the bare tunnel hostname) is not supported; choose a name".to_owned(),
+        );
+    }
+    if name.is_empty() {
+        return Err("the route name is empty; use NAME=TARGET".to_owned());
+    }
+    // The SDK accepts these, but one reads like a port: `url 3000` is far more
+    // likely a misplaced target than a route name.
+    if name.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!(
+            "route name '{name}' looks like a port; a name cannot consist only of digits"
+        ));
+    }
+    if !opentunnel::protocol::names::is_valid_route(name) {
+        return Err(format!(
+            "invalid route name '{name}': use lowercase letters, digits, and hyphens \
+             (at most 63, starting and ending with a letter or digit)"
+        ));
+    }
+    Ok(name.to_owned())
 }
 
 /// Parses `3000`, `127.0.0.1:8080`, `localhost:8080`, `example.test:443`, or
@@ -266,26 +413,40 @@ mod tests {
     }
 
     fn parse_ephemeral(args: &[&str]) -> ForwardArgs {
-        let Command::Ephemeral(forward) = Cli::try_parse_from(args).unwrap().command else {
+        let Command::Ephemeral(forward) = Cli::try_parse_valid(args).unwrap().command else {
             panic!("expected ephemeral");
         };
         forward
     }
 
+    fn loopback(port: u16) -> Target {
+        Target {
+            host: "127.0.0.1".into(),
+            port,
+        }
+    }
+
+    fn ephemeral_routes(routes: &[&str]) -> RouteSpec {
+        let mut args = vec!["p", "ephemeral"];
+        args.extend_from_slice(routes);
+        parse_ephemeral(&args).routes().unwrap()
+    }
+
+    /// The message of an argument error, which must exit 2.
+    fn usage_error(args: &[&str]) -> String {
+        let error = Cli::try_parse_valid(args).unwrap_err();
+        assert_eq!(error.exit_code(), 2, "{args:?}: {error}");
+        error.to_string()
+    }
+
     #[test]
     fn bare_port_targets_loopback() {
-        let cli = Cli::try_parse_from(["p", "up", "3000", "--dir", "./state"]).unwrap();
+        let cli = Cli::try_parse_valid(["p", "up", "3000", "--dir", "./state"]).unwrap();
         let Command::Up { state, forward } = cli.command else {
             panic!("expected up");
         };
         assert_eq!(state.directory, PathBuf::from("./state"));
-        assert_eq!(
-            forward.target,
-            Target {
-                host: "127.0.0.1".into(),
-                port: 3000
-            }
-        );
+        assert_eq!(forward.routes(), Ok(RouteSpec::Random(loopback(3000))));
     }
 
     #[test]
@@ -338,28 +499,177 @@ mod tests {
     #[test]
     fn ephemeral_has_no_directory_option() {
         let forward = parse_ephemeral(&["p", "ephemeral", "3000"]);
-        assert_eq!(forward.target.port, 3000);
+        assert_eq!(forward.routes(), Ok(RouteSpec::Random(loopback(3000))));
         let error =
-            Cli::try_parse_from(["p", "ephemeral", "3000", "--dir", "./state"]).unwrap_err();
+            Cli::try_parse_valid(["p", "ephemeral", "3000", "--dir", "./state"]).unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]
     fn forwarding_requires_a_target() {
         for args in [&["p", "ephemeral"][..], &["p", "up", "--dir", "./state"]] {
-            let error = Cli::try_parse_from(args).unwrap_err();
+            let error = Cli::try_parse_valid(args).unwrap_err();
             assert_eq!(
                 error.kind(),
                 clap::error::ErrorKind::MissingRequiredArgument
             );
-            assert!(error.to_string().contains("<TARGET>"), "{error}");
+            assert!(
+                error.to_string().contains("<TARGET | NAME=TARGET>"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn named_routes_keep_their_order_and_targets() {
+        assert_eq!(
+            ephemeral_routes(&["wiki=4000", "web=localhost:3000", "v6=[::1]:80"]),
+            RouteSpec::Named(vec![
+                ("wiki".into(), loopback(4000)),
+                (
+                    "web".into(),
+                    Target {
+                        host: "localhost".into(),
+                        port: 3000
+                    }
+                ),
+                (
+                    "v6".into(),
+                    Target {
+                        host: "::1".into(),
+                        port: 80
+                    }
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn one_named_route_is_allowed_and_names_may_share_a_target() {
+        assert_eq!(
+            ephemeral_routes(&["web=3000"]),
+            RouteSpec::Named(vec![("web".into(), loopback(3000))])
+        );
+        assert_eq!(
+            ephemeral_routes(&["a=3000", "b=3000"]),
+            RouteSpec::Named(vec![
+                ("a".into(), loopback(3000)),
+                ("b".into(), loopback(3000))
+            ])
+        );
+        assert!(matches!(
+            ephemeral_routes(&["1-2=3000"]),
+            RouteSpec::Named(_)
+        ));
+        let longest = "a".repeat(63);
+        let arg = format!("{longest}=1");
+        assert!(matches!(ephemeral_routes(&[&arg]), RouteSpec::Named(_)));
+    }
+
+    #[test]
+    fn up_accepts_named_routes_too() {
+        let cli = Cli::try_parse_valid(["p", "up", "web=3000", "wiki=4000", "--dir", "s"]).unwrap();
+        let Command::Up { forward, .. } = cli.command else {
+            panic!("expected up");
+        };
+        assert!(matches!(forward.routes(), Ok(RouteSpec::Named(named)) if named.len() == 2));
+    }
+
+    #[test]
+    fn several_bare_targets_must_be_named() {
+        let message = usage_error(&["p", "ephemeral", "3000", "4000"]);
+        assert!(message.contains("name each route"), "{message}");
+        let message = usage_error(&["p", "up", "3000", "4000", "--dir", "s"]);
+        assert!(message.contains("name each route"), "{message}");
+    }
+
+    #[test]
+    fn bare_and_named_targets_cannot_be_mixed() {
+        for args in [
+            &["p", "ephemeral", "3000", "web=4000"][..],
+            &["p", "ephemeral", "web=4000", "3000"],
+        ] {
+            let message = usage_error(args);
+            assert!(message.contains("not both"), "{message}");
+        }
+    }
+
+    #[test]
+    fn duplicate_route_names_are_rejected() {
+        let message = usage_error(&["p", "ephemeral", "web=3000", "web=4000"]);
+        assert!(message.contains("'web' is given twice"), "{message}");
+    }
+
+    #[test]
+    fn invalid_route_names_are_rejected() {
+        let too_long = format!("{}=3000", "a".repeat(64));
+        for arg in [
+            "Web=3000",
+            "web-=3000",
+            "we_b=3000",
+            "a.b=3000",
+            "3000=4000",
+            "=3000",
+            "@=3000",
+            too_long.as_str(),
+        ] {
+            let message = usage_error(&["p", "ephemeral", arg]);
+            assert!(message.contains("route name"), "{arg}: {message}");
+        }
+        assert!(usage_error(&["p", "ephemeral", "@=3000"]).contains("not supported"));
+        let message = usage_error(&["p", "ephemeral", "--", "-web=3000"]);
+        assert!(message.contains("route name"), "{message}");
+    }
+
+    #[test]
+    fn a_named_route_still_needs_a_valid_target() {
+        for arg in ["web=", "web=0", "web=host:", "web=a=b"] {
+            usage_error(&["p", "ephemeral", arg]);
+        }
+    }
+
+    #[test]
+    fn too_many_routes_are_rejected() {
+        let routes: Vec<String> = (0..=MAX_ROUTES)
+            .map(|index| format!("r{index}=3000"))
+            .collect();
+        let mut args = vec!["p", "ephemeral"];
+        args.extend(routes.iter().map(String::as_str));
+        let message = usage_error(&args);
+        assert!(message.contains("at most 128 routes"), "{message}");
+        args.pop();
+        assert!(
+            Cli::try_parse_valid(&args).is_ok(),
+            "128 routes are allowed"
+        );
+    }
+
+    #[test]
+    fn url_takes_optional_route_names() {
+        let Command::Url(url) = Cli::try_parse_valid(["p", "url", "--dir", "s"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected url");
+        };
+        assert!(url.names.is_empty());
+        let Command::Url(url) = Cli::try_parse_valid(["p", "url", "--dir", "s", "web", "wiki"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected url");
+        };
+        assert_eq!(url.names, ["web", "wiki"]);
+        for name in ["Web", "@", "3000=x", "3000"] {
+            let message = usage_error(&["p", "url", "--dir", "s", name]);
+            assert!(message.contains("route name"), "{name}: {message}");
         }
     }
 
     #[test]
     fn zero_timeouts_are_rejected() {
         for flag in ["--startup-timeout", "--shutdown-timeout"] {
-            let error = Cli::try_parse_from(["p", "ephemeral", "3000", flag, "0"]).unwrap_err();
+            let error = Cli::try_parse_valid(["p", "ephemeral", "3000", flag, "0"]).unwrap_err();
             assert_eq!(error.exit_code(), 2);
             assert!(error.to_string().contains(flag), "{error}");
         }
@@ -392,7 +702,7 @@ mod tests {
             assert_eq!(forward.run.network.api.as_deref(), Some(origin), "{api}");
         }
         for api in ["ftp://host", "not a url"] {
-            let error = Cli::try_parse_from(["p", "ephemeral", "3000", "--api", api]).unwrap_err();
+            let error = Cli::try_parse_valid(["p", "ephemeral", "3000", "--api", api]).unwrap_err();
             assert_eq!(error.exit_code(), 2);
             assert!(error.to_string().contains("--api"), "{error}");
         }
@@ -408,7 +718,7 @@ mod tests {
             "http://127.0.0.1:8080?x=1",
             "http://127.0.0.1:8080#frag",
         ] {
-            let error = Cli::try_parse_from(["p", "ephemeral", "3000", "--api", api]).unwrap_err();
+            let error = Cli::try_parse_valid(["p", "ephemeral", "3000", "--api", api]).unwrap_err();
             assert_eq!(error.exit_code(), 2, "{api} should be rejected");
             assert!(error.to_string().contains("origin only"), "{error}");
         }
@@ -417,13 +727,13 @@ mod tests {
     #[test]
     fn a_repeated_verbose_flag_is_accepted() {
         let cli =
-            Cli::try_parse_from(["p", "delete", "--dir", "s", "--verbose", "--verbose"]).unwrap();
+            Cli::try_parse_valid(["p", "delete", "--dir", "s", "--verbose", "--verbose"]).unwrap();
         assert!(matches!(cli.command, Command::Delete { network, .. } if network.verbose));
     }
 
     #[test]
     fn version_reports_the_build_id() {
-        let version = Cli::try_parse_from(["p", "--version"]).unwrap_err();
+        let version = Cli::try_parse_valid(["p", "--version"]).unwrap_err();
         assert_eq!(
             version.to_string(),
             format!("portable-opentunnel {BUILD_ID}\n")

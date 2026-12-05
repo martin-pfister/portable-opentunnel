@@ -4,7 +4,7 @@ publish = false
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "Expose one local service through OpenTunnel from a foreground process"
+description = "Expose local services through OpenTunnel from a foreground process"
 repository = "https://github.com/martin-pfister/portable-opentunnel"
 readme = "README.md"
 

@@ -268,8 +268,13 @@ struct Shared {
     ca: Arc<TestCa>,
     backend: Option<SocketAddr>,
     counter: Arc<AtomicUsize>,
-    /// The plaintext response the visitor received, once the exchange is done.
+    /// The plaintext response the visitor received on the first attached
+    /// route, once the exchange is done.
     visitor_response: AsyncMutex<Option<String>>,
+    /// The visitor's response per route name, for every attached route.
+    route_responses: AsyncMutex<HashMap<String, String>>,
+    /// The route names of each attach, in order.
+    attached_routes: Mutex<Vec<Vec<String>>>,
 }
 
 /// The running fixture. Dropping it stops the listener and joins the thread.
@@ -333,6 +338,8 @@ impl FakeApi {
             backend,
             counter: Arc::new(AtomicUsize::new(0)),
             visitor_response: AsyncMutex::new(None),
+            route_responses: AsyncMutex::new(HashMap::new()),
+            attached_routes: Mutex::new(Vec::new()),
         });
 
         let server_shared = Arc::clone(&shared);
@@ -438,6 +445,31 @@ impl FakeApi {
     /// The plaintext HTTP response the visitor received through the tunnel.
     pub async fn visitor_response(&self) -> Option<String> {
         self.shared.visitor_response.lock().await.clone()
+    }
+
+    /// The route names the most recent attach claimed.
+    pub fn last_attached_routes(&self) -> Option<Vec<String>> {
+        self.shared.attached_routes.lock().unwrap().last().cloned()
+    }
+
+    /// Waits until a visitor exchange through every one of `routes` produced
+    /// a response, and returns them by route name.
+    pub async fn wait_route_responses(
+        &self,
+        routes: &[&str],
+        timeout: Duration,
+    ) -> Option<HashMap<String, String>> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            {
+                let responses = self.shared.route_responses.lock().await;
+                if routes.iter().all(|route| responses.contains_key(*route)) {
+                    return Some(responses.clone());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
     }
 
     /// Waits until the visitor exchange produced a response.
@@ -924,6 +956,7 @@ where
         Some(routes) => routes,
         None => return Ok(()),
     };
+    shared.attached_routes.lock().unwrap().push(routes.clone());
     let (behaviour, drop_after_attach) = {
         let mut guard = shared.behaviour.lock().unwrap();
         // Consume the one-shot drop under a single lock so exactly the first
@@ -967,7 +1000,7 @@ where
         return Ok(());
     }
 
-    // One bounded visitor exchange per attach.
+    // One bounded visitor exchange per attached route, one after another.
     let hostname = shared
         .tunnels
         .lock()
@@ -976,26 +1009,41 @@ where
         .next()
         .map(|tunnel| tunnel.hostname.clone())
         .unwrap_or_else(|| "example.test".to_owned());
-    let route = routes.first().cloned().unwrap_or_else(|| "@".to_owned());
-    let sni = if route == "@" {
-        hostname.clone()
+    let visited = if routes.is_empty() {
+        vec!["@".to_owned()]
     } else {
-        format!("{route}.{hostname}")
+        routes.clone()
     };
-    let conn = 1u32;
-    shared.metrics.opens.fetch_add(1, Ordering::SeqCst);
-    send(
-        &mut socket,
-        &ServerMessage::Open {
-            conn,
-            peer: "203.0.113.9".to_owned(),
-            sni: sni.clone(),
-            alpn: "http/1.1".to_owned(),
-        },
-    )
-    .await?;
+    for (index, route) in visited.iter().enumerate() {
+        let sni = if route == "@" {
+            hostname.clone()
+        } else {
+            format!("{route}.{hostname}")
+        };
+        let conn = u32::try_from(index + 1).expect("few routes");
+        shared.metrics.opens.fetch_add(1, Ordering::SeqCst);
+        send(
+            &mut socket,
+            &ServerMessage::Open {
+                conn,
+                peer: "203.0.113.9".to_owned(),
+                sni: sni.clone(),
+                alpn: "http/1.1".to_owned(),
+            },
+        )
+        .await?;
 
-    let _ = visit(&mut socket, conn, &sni, &shared).await;
+        if let Ok(text) = visit(&mut socket, conn, &sni, &shared).await {
+            if index == 0 {
+                *shared.visitor_response.lock().await = Some(text.clone());
+            }
+            shared
+                .route_responses
+                .lock()
+                .await
+                .insert(route.clone(), text);
+        }
+    }
     // A healthy session must NOT be closed here. Closing it would make the SDK
     // legitimately reconnect, and that reconnect opens a second visitor
     // connection — so any test asserting "one session carried traffic" would be
@@ -1050,8 +1098,8 @@ async fn send(socket: &mut Bridge, message: &ServerMessage) -> io::Result<()> {
 /// bridge data frames. The SDK terminates TLS, resolves the route, connects to
 /// the backend, and copies both ways.
 ///
-/// Returns the plaintext response the backend produced, and records it on the
-/// fixture so a test can wait for it without owning the bridge task.
+/// Returns the plaintext response the backend produced. The caller records it
+/// on the fixture so a test can wait for it without owning the bridge task.
 async fn visit(socket: &mut Bridge, conn: u32, sni: &str, shared: &Shared) -> io::Result<String> {
     let config = shared.ca.client_config();
     let server_name = ServerName::try_from(sni.to_owned()).map_err(io::Error::other)?;
@@ -1137,9 +1185,7 @@ async fn visit(socket: &mut Bridge, conn: u32, sni: &str, shared: &Shared) -> io
         }
     }
 
-    let text = String::from_utf8_lossy(&response).into_owned();
-    *shared.visitor_response.lock().await = Some(text.clone());
-    Ok(text)
+    Ok(String::from_utf8_lossy(&response).into_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -1152,6 +1198,16 @@ pub const BACKEND_BODY: &str = "hello-from-backend";
 /// Accepts connections until the listener fails, answering one HTTP request
 /// per connection with `200` and [`BACKEND_BODY`], and counting it.
 pub async fn serve_backend(listener: TcpListener, requests: Arc<AtomicUsize>) {
+    serve_backend_with_body(listener, requests, BACKEND_BODY).await;
+}
+
+/// [`serve_backend`] with its own response body, so a test can tell several
+/// backends apart.
+pub async fn serve_backend_with_body(
+    listener: TcpListener,
+    requests: Arc<AtomicUsize>,
+    body: &'static str,
+) {
     loop {
         let Ok((mut stream, _)) = listener.accept().await else {
             return;
@@ -1168,8 +1224,8 @@ pub async fn serve_backend(listener: TcpListener, requests: Arc<AtomicUsize>) {
             }
             requests.fetch_add(1, Ordering::SeqCst);
             let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{BACKEND_BODY}",
-                BACKEND_BODY.len()
+                "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
             );
             let _ = stream.write_all(response.as_bytes()).await;
             let _ = stream.flush().await;

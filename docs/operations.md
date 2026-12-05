@@ -10,7 +10,8 @@ Run `./portable-opentunnel --help` for all flags and their defaults.
   on first use.
 - **`init --dir DIR`** creates the saved URL if needed and prints it, without
   forwarding.
-- **`url --dir DIR`** prints the saved URL. It works offline and does not check
+- **`url --dir DIR [NAME...]`** prints the saved URL, or with names the URL of
+  each [named route](#named-routes). It works offline and does not check
   whether a tunnel is running. It exits with status 3 if there is no finished
   URL, for example after an interrupted setup or deletion.
 - **`delete --dir DIR`** deletes the URL at the service, then removes the local
@@ -21,6 +22,30 @@ Run `./portable-opentunnel --help` for all flags and their defaults.
 forward until SIGINT, SIGTERM, or a fatal tunnel error. They neither start your
 service nor check that it is healthy. Only one process can use a state
 directory at a time.
+
+## Named routes
+
+`up` and `ephemeral` take either one `TARGET` or one or more `NAME=TARGET`
+arguments. Each named route is served at `https://NAME.<id>.opentunnel.xyz`
+from the same tunnel and process, and the URLs are printed one per line in
+argument order.
+
+- A name is 1 to 63 lowercase letters, digits, and hyphens, starting and ending
+  with a letter or digit, and not only digits. Names must be unique; several
+  names may share a target. At most 128 routes can be given.
+- A bare `TARGET` and named routes cannot be mixed. With named routes, only
+  the given names are claimed; the saved random route is not added.
+- Named routes are not saved. A named URL follows from the name and the state
+  directory's `<id>`, so it stays the same for as long as the directory exists,
+  whatever the ports or the argument order. `url --dir DIR NAME...` prints it
+  in advance, without checking that the name will be used.
+- With `ephemeral`, every run has a new `<id>`, so the named URLs change too.
+
+**Named URLs can be guessed.** The `<id>` hostname appears in public
+certificate logs, so anyone can try `web.<id>`, `api.<id>`, and so on. The
+random route of a single `TARGET` never appears there, which keeps that URL
+unguessable. Use named routes for services with their own authentication, or
+add a random part to the name, such as `wiki-x7k2q9m4=4000`.
 
 ## Timeouts
 

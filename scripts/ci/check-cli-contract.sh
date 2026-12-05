@@ -60,6 +60,12 @@ expect_exit 2 "no command" "$binary"
 expect_exit 2 "invalid target" "$binary" ephemeral not-a-port
 expect_exit 2 "port 0" "$binary" ephemeral 0
 expect_exit 2 "url with a target" "$binary" url 3000
+expect_exit 2 "two unnamed targets" "$binary" ephemeral 3000 4000
+expect_exit 2 "an unnamed and a named target" "$binary" ephemeral 3000 web=4000
+expect_exit 2 "a duplicate route name" "$binary" ephemeral web=3000 web=4000
+expect_exit 2 "an invalid route name" "$binary" ephemeral Web=3000
+expect_exit 2 "the bare hostname as a route" "$binary" ephemeral @=3000
+expect_exit 2 "url with an invalid route name" "$binary" url --dir "$home/absent-state" Web
 expect_exit 2 "ephemeral with --dir" "$binary" ephemeral 3000 --dir "$home/disposable" \
   --api http://127.0.0.1:1 --startup-timeout 1 --shutdown-timeout 1
 expect_exit 2 "up without --dir" "$binary" up 3000 --api http://127.0.0.1:1

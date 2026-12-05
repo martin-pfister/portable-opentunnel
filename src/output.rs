@@ -1,18 +1,19 @@
-//! The two output channels: stdout carries only the URL, and every diagnostic
-//! goes to stderr.
+//! The two output channels: stdout carries only URLs, one per line, and every
+//! diagnostic goes to stderr.
 
 use std::io::Write;
 
 use crate::error::{AppError, AppResult};
 
-/// Writes the URL line to stdout.
+/// Writes one URL per line to stdout, flushed together.
 ///
 /// `println!` panics on a closed pipe, which would turn a benign condition
 /// (`| head -1`) into exit 101. This reports it as an ordinary operational
 /// failure instead, so the caller's cleanup path still runs.
-pub fn print_url(url: &str) -> AppResult<()> {
+pub fn print_urls(urls: &[String]) -> AppResult<()> {
     let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "{url}")
+    urls.iter()
+        .try_for_each(|url| writeln!(stdout, "{url}"))
         .and_then(|()| stdout.flush())
         .map_err(AppError::io("writing the URL to stdout"))
 }

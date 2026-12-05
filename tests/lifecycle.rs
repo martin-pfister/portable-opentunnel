@@ -26,7 +26,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fake_api::{BACKEND_BODY, FakeApi, serve_backend};
+use fake_api::{BACKEND_BODY, FakeApi, serve_backend_with_body};
 use scratch::Scratch;
 
 impl Scratch {
@@ -179,6 +179,15 @@ impl Process {
         }
     }
 
+    /// Every stdout line not yet consumed by `wait_line`. Complete only once
+    /// the child has exited (and its readers were joined).
+    fn unread_stdout(&mut self) -> Vec<String> {
+        while let Ok(line) = self.lines.try_recv() {
+            self.pending.push(line);
+        }
+        std::mem::take(&mut self.pending)
+    }
+
     fn take_pending(&mut self, needle: &str) -> Option<String> {
         let index = self.pending.iter().position(|line| line.contains(needle))?;
         Some(self.pending.remove(index))
@@ -318,15 +327,20 @@ impl Backend {
     /// attempt and fall through to IPv4 — which is exactly the resolution
     /// behaviour worth testing.
     fn start() -> Self {
-        Self::build(false)
+        Self::build(false, BACKEND_BODY)
+    }
+
+    /// A backend on `127.0.0.1` that answers with its own `body`.
+    fn start_with_body(body: &'static str) -> Self {
+        Self::build(false, body)
     }
 
     /// A backend on `127.0.0.1` *and* `::1`, for an explicit IPv6 target.
     fn start_dual() -> Self {
-        Self::build(true)
+        Self::build(true, BACKEND_BODY)
     }
 
-    fn build(want_ipv6: bool) -> Self {
+    fn build(want_ipv6: bool, body: &'static str) -> Self {
         let requests = Arc::new(AtomicUsize::new(0));
         let v6_requests = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&requests);
@@ -355,10 +369,10 @@ impl Backend {
                     .send((port, v6.is_some()))
                     .expect("reporting the backend port");
 
-                let v4_loop = serve_backend(v4, counter);
+                let v4_loop = serve_backend_with_body(v4, counter, body);
                 match v6 {
                     Some(v6) => {
-                        let v6_loop = serve_backend(v6, v6_counter);
+                        let v6_loop = serve_backend_with_body(v6, v6_counter, body);
                         tokio::join!(v4_loop, v6_loop);
                     }
                     None => v4_loop.await,
@@ -614,6 +628,170 @@ fn persistent_forward_serves_traffic_then_keeps_identity_on_sigterm() {
         1,
         "a restart must reuse the identity, not create another"
     );
+}
+
+/// Reads the next `count` URL lines from stdout, in order.
+fn url_lines(process: &mut Process, count: usize, timeout: Duration) -> Vec<String> {
+    (0..count)
+        .map(|_| {
+            process
+                .wait_line("https://", timeout)
+                .unwrap_or_else(|error| panic!("{error}"))
+                .trim()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// Runs the offline `url` command and returns its stdout lines.
+fn url_command(scratch: &Scratch, state: &Path, names: &[&str]) -> Vec<String> {
+    let mut args = vec!["url", "--dir", state.to_str().unwrap()];
+    args.extend_from_slice(names);
+    let mut process = Process::spawn(scratch, &args, &[]);
+    process
+        .expect_code(0, Duration::from_secs(10), "url")
+        .unwrap_or_else(|error| panic!("{error}"));
+    let lines = url_lines(&mut process, names.len().max(1), Duration::from_secs(5));
+    assert_eq!(
+        process.unread_stdout(),
+        Vec::<String>::new(),
+        "url must print only the URLs"
+    );
+    lines
+}
+
+/// The documented named-route workflow: `init`, `url NAME...` offline, then
+/// `up NAME=TARGET...` serves exactly those URLs, each name reaching its own
+/// target, and the saved random route is not claimed.
+#[test]
+fn named_routes_serve_the_urls_that_url_printed() {
+    let scratch = Scratch::new();
+    let (api, web) = fixture_with(&scratch, Backend::start_with_body("hello-from-web"));
+    let wiki = Backend::start_with_body("hello-from-wiki");
+    let state = scratch.state();
+
+    let random = init(&scratch, &api, &state, &[]);
+    let random_route = random
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('.').next())
+        .expect("a random route label")
+        .to_owned();
+    let predicted = url_command(&scratch, &state, &["web", "wiki"]);
+    let hostname = random
+        .split_once('.')
+        .map(|(_, hostname)| hostname)
+        .unwrap();
+    assert_eq!(
+        predicted,
+        [
+            format!("https://web.{hostname}"),
+            format!("https://wiki.{hostname}")
+        ]
+    );
+
+    let api_url = api.api_url();
+    let web_route = format!("web={}", web.target());
+    let wiki_route = format!("wiki={}", wiki.target());
+    let mut process = Process::spawn(
+        &scratch,
+        &[
+            "up",
+            &web_route,
+            &wiki_route,
+            "--dir",
+            state.to_str().unwrap(),
+            "--api",
+            &api_url,
+            "--startup-timeout",
+            "30",
+            "--shutdown-timeout",
+            "10",
+        ],
+        &[],
+    );
+    let printed = url_lines(&mut process, 2, Duration::from_secs(40));
+    assert_eq!(printed, predicted, "up must print the URLs url predicted");
+
+    let mut claimed = api.last_attached_routes().expect("an attach happened");
+    claimed.sort();
+    assert_eq!(claimed, ["web", "wiki"]);
+    assert!(
+        !claimed.contains(&random_route),
+        "the random route is not claimed"
+    );
+
+    let responses = block_on(api.wait_route_responses(&["web", "wiki"], Duration::from_secs(20)))
+        .expect("a visitor exchange through each named route");
+    for route in ["web", "wiki"] {
+        let response = &responses[route];
+        let body = format!("hello-from-{route}");
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.ends_with(&body),
+            "route {route} must reach its own backend; got: {response:?}"
+        );
+    }
+    assert!(web.requests() >= 1 && wiki.requests() >= 1);
+
+    process.signal(libc::SIGTERM);
+    process
+        .expect_code(143, Duration::from_secs(20), "SIGTERM with named routes")
+        .expect("SIGTERM must exit 143");
+    assert_eq!(
+        process.unread_stdout(),
+        Vec::<String>::new(),
+        "up must print only the named URLs"
+    );
+    assert_eq!(api.creates(), 1, "up reuses the identity init created");
+    assert_eq!(api.deletes(), 0, "reusable state is kept");
+    assert_eq!(
+        url_command(&scratch, &state, &[]),
+        [random],
+        "the saved random URL is unchanged"
+    );
+}
+
+/// Ephemeral named routes attach with exactly the given names and delete the
+/// identity, and with it every named URL, on exit.
+#[test]
+fn ephemeral_named_routes_are_deleted_on_exit() {
+    let scratch = Scratch::new();
+    let (api, backend) = fixture(&scratch);
+    let api_url = api.api_url();
+    let route_a = format!("b-route={}", backend.target());
+    let route_b = format!("a-route={}", backend.target());
+    let mut process = Process::spawn(
+        &scratch,
+        &[
+            "ephemeral",
+            &route_a,
+            &route_b,
+            "--api",
+            &api_url,
+            "--startup-timeout",
+            "30",
+            "--shutdown-timeout",
+            "15",
+        ],
+        &[],
+    );
+    let printed = url_lines(&mut process, 2, Duration::from_secs(40));
+    assert!(
+        printed[0].starts_with("https://b-route.") && printed[1].starts_with("https://a-route."),
+        "URLs follow the argument order: {printed:?}"
+    );
+    let state = scratch.ephemeral_state();
+
+    process.signal(libc::SIGTERM);
+    process
+        .expect_code(143, Duration::from_secs(25), "ephemeral SIGTERM")
+        .expect("SIGTERM must exit 143");
+    assert_eq!(
+        process.unread_stdout(),
+        Vec::<String>::new(),
+        "ephemeral must print only the named URLs"
+    );
+    assert!(api.all_deleted(), "the registration must be deleted");
+    assert!(!state.exists(), "the ephemeral state must be removed");
 }
 
 /// Without an explicit directory, ephemeral forwarding uses TMPDIR and

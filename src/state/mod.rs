@@ -204,17 +204,28 @@ fn shell_quote(value: &str) -> String {
     }
 }
 
-/// The saved URL, for the read-only `url` command.
+/// The saved random URL, or with `names` the URL of each named route in order,
+/// for the read-only `url` command.
 ///
 /// Strictly local: it never creates the directory or takes the lock, and reads
 /// the wrapper route and the SDK's `tunnel.json` hostname only, never a
 /// credential. The SDK writes `tunnel.json` last by atomic rename, so its
 /// presence is the completion marker. Fails with [`crate::error::NO_TUNNEL`]
 /// when nothing usable is initialized.
-pub fn saved_url(directory: &Path) -> AppResult<String> {
+///
+/// Named routes are not saved: their URLs follow from the name and the
+/// hostname, so whether a name is ever served is not checked.
+pub fn saved_urls(directory: &Path, names: &[String]) -> AppResult<Vec<String>> {
     let root = &directory::absolutize(directory);
     match classify(root)? {
-        Classification::Initialized { meta, hostname } => Ok(route_url(&meta.route, &hostname)),
+        Classification::Initialized { meta, hostname } => Ok(if names.is_empty() {
+            vec![route_url(&meta.route, &hostname)]
+        } else {
+            names
+                .iter()
+                .map(|name| route_url(name, &hostname))
+                .collect()
+        }),
         Classification::FirstRun { .. } | Classification::Resumable { .. } => Err(
             AppError::no_tunnel(format!("No tunnel initialized in {}.", root.display())),
         ),
@@ -335,16 +346,46 @@ mod tests {
         let temp = TempDir::new();
         let root = temp.path().join("state");
         create_private_dir(&root).unwrap();
-        assert_eq!(saved_url(&root).unwrap_err().code, NO_TUNNEL);
+        assert_eq!(saved_urls(&root, &[]).unwrap_err().code, NO_TUNNEL);
 
         let residue = root.join("wrapper.json.tmp-1-abc");
         fs::write(&residue, b"{}").unwrap();
-        assert_eq!(saved_url(&root).unwrap_err().code, NO_TUNNEL);
+        assert_eq!(saved_urls(&root, &[]).unwrap_err().code, NO_TUNNEL);
         assert!(residue.exists(), "url is read-only");
 
         fs::remove_file(&residue).unwrap();
         write_wrapper(&root, &reusable("abc")).unwrap();
-        assert_eq!(saved_url(&root).unwrap_err().code, NO_TUNNEL);
+        assert_eq!(saved_urls(&root, &[]).unwrap_err().code, NO_TUNNEL);
+    }
+
+    #[test]
+    fn saved_urls_derive_named_urls_from_the_hostname() {
+        let temp = TempDir::new();
+        let root = temp.path().join("state");
+        initialized(&root, "abc", "x.opentunnel.xyz");
+        assert_eq!(
+            saved_urls(&root, &[]).unwrap(),
+            ["https://abc.x.opentunnel.xyz"]
+        );
+        let names = ["wiki".to_owned(), "web".to_owned()];
+        assert_eq!(
+            saved_urls(&root, &names).unwrap(),
+            [
+                "https://wiki.x.opentunnel.xyz",
+                "https://web.x.opentunnel.xyz"
+            ],
+            "named URLs replace the random one, in the given order"
+        );
+    }
+
+    #[test]
+    fn saved_urls_for_names_still_need_an_initialized_tunnel() {
+        let temp = TempDir::new();
+        let root = temp.path().join("state");
+        create_private_dir(&root).unwrap();
+        write_wrapper(&root, &reusable("abc")).unwrap();
+        let error = saved_urls(&root, &["web".to_owned()]).unwrap_err();
+        assert_eq!(error.code, NO_TUNNEL);
     }
 
     #[test]
@@ -353,7 +394,7 @@ mod tests {
         let root = temp.path().join("state");
         initialized(&root, "abc", "abc.opentunnel.xyz");
         mark_remote_deleted(&root, &reusable("abc")).unwrap();
-        let error = saved_url(&root).unwrap_err();
+        let error = saved_urls(&root, &[]).unwrap_err();
         assert_eq!(error.code, NO_TUNNEL);
         assert!(error.message.contains("delete --dir"), "{error}");
     }
@@ -364,12 +405,12 @@ mod tests {
         let root = temp.path().join("state");
         create_private_dir(&root).unwrap();
         fs::write(root.join(layout::WRAPPER_FILE), b"{oops").unwrap();
-        assert_eq!(saved_url(&root).unwrap_err().code, FAILURE);
+        assert_eq!(saved_urls(&root, &[]).unwrap_err().code, FAILURE);
 
         let sdk_only = temp.path().join("sdk-only");
         let profile = layout::profile_dir(&sdk_only);
         fs::create_dir_all(&profile).unwrap();
         fs::write(profile.join(layout::TUNNEL), b"{}").unwrap();
-        assert_eq!(saved_url(&sdk_only).unwrap_err().code, FAILURE);
+        assert_eq!(saved_urls(&sdk_only, &[]).unwrap_err().code, FAILURE);
     }
 }

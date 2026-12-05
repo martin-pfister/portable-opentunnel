@@ -15,10 +15,8 @@ mod trust;
 
 use std::time::Duration;
 
-use clap::Parser;
-
-use crate::cli::{Cli, Command, RunArgs};
-use crate::error::AppResult;
+use crate::cli::{Cli, Command, ForwardArgs, RouteSpec, RunArgs};
+use crate::error::{AppError, AppResult};
 use crate::forward::Run;
 use crate::state::directory::Selection;
 
@@ -27,7 +25,7 @@ fn main() {
     // cleanup, or a hung exit must be noticed and, on the second one, forced.
     signals::install();
 
-    let code = match execute(Cli::parse().command) {
+    let code = match execute(Cli::parse_valid().command) {
         Ok(warnings) => {
             for warning in warnings {
                 output::diagnostic(format!("warning: {warning}"));
@@ -46,13 +44,13 @@ fn main() {
 /// Runs one command and returns warnings for stderr.
 fn execute(command: Command) -> AppResult<Vec<String>> {
     match command {
-        Command::Url(state) => {
-            output::print_url(&state::saved_url(&state.directory)?)?;
+        Command::Url(args) => {
+            output::print_urls(&state::saved_urls(&args.state.directory, &args.names)?)?;
             Ok(Vec::new())
         }
         Command::Init { state, run } => {
             let url = forward::init(&run_with(Selection::Reusable(&state.directory), &run)?)?;
-            output::print_url(&url)?;
+            output::print_urls(&[url])?;
             Ok(Vec::new())
         }
         Command::Up {
@@ -60,10 +58,10 @@ fn execute(command: Command) -> AppResult<Vec<String>> {
             forward: args,
         } => forward::forward(
             &run_with(Selection::Reusable(&state.directory), &args.run)?,
-            &args.target,
+            &routes(&args)?,
         ),
         Command::Ephemeral(args) => {
-            forward::forward(&run_with(Selection::Ephemeral, &args.run)?, &args.target)
+            forward::forward(&run_with(Selection::Ephemeral, &args.run)?, &routes(&args)?)
         }
         Command::Delete {
             state,
@@ -77,6 +75,12 @@ fn execute(command: Command) -> AppResult<Vec<String>> {
             network.log(),
         ),
     }
+}
+
+/// The routes, already checked when parsing; rechecked rather than assumed.
+fn routes(args: &ForwardArgs) -> AppResult<RouteSpec> {
+    args.routes()
+        .map_err(|message| AppError::new(error::USAGE, message))
 }
 
 fn run_with<'a>(state_dir: Selection<'a>, args: &'a RunArgs) -> AppResult<Run<'a>> {
