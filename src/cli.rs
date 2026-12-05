@@ -329,18 +329,11 @@ pub fn parse_target(value: &str) -> Result<Target, String> {
         let port = after
             .strip_prefix(':')
             .ok_or_else(|| format!("invalid target '{value}': expected [IPv6]:port"))?;
-        if host.is_empty()
-            || !host
-                .chars()
-                .all(|ch| ch.is_ascii_hexdigit() || ch == ':' || ch == '.')
-        {
+        // Parse it fully: a merely plausible string such as `:::` would pass
+        // here and only fail when a visitor connects.
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(format!(
                 "invalid target '{value}': '{host}' is not an IPv6 address"
-            ));
-        }
-        if host.matches(':').count() < 2 && !host.contains('.') {
-            return Err(format!(
-                "invalid target '{value}': '{host}' is not a full IPv6 address"
             ));
         }
         (host.to_owned(), port)
@@ -458,6 +451,9 @@ mod tests {
             ("my_host:51234", "my_host", 51234),
             ("[::1]:8080", "::1", 8080),
             ("[2001:db8::1]:9000", "2001:db8::1", 9000),
+            ("[::]:80", "::", 80),
+            ("[::ffff:127.0.0.1]:80", "::ffff:127.0.0.1", 80),
+            ("[1:2:3:4:5:6:7:8]:80", "1:2:3:4:5:6:7:8", 80),
         ] {
             let target = parse_target(input).unwrap();
             assert_eq!(target.host, host, "{input}");
@@ -491,6 +487,14 @@ mod tests {
             "host:3000:4000",
             "[zz]:3000",
             "bad host:3000",
+            "[]:80",
+            "[:::]:80",
+            "[1:2]:80",
+            "[::1::2]:80",
+            "[12345::1]:80",
+            "[1:2:3:4:5:6:7:8:9]:80",
+            "[127.0.0.1]:80",
+            "[fe80::1%eth0]:80",
         ] {
             assert!(parse_target(input).is_err(), "{input} should be invalid");
         }
@@ -623,7 +627,7 @@ mod tests {
 
     #[test]
     fn a_named_route_still_needs_a_valid_target() {
-        for arg in ["web=", "web=0", "web=host:", "web=a=b"] {
+        for arg in ["web=", "web=0", "web=host:", "web=a=b", "web=[:::]:80"] {
             usage_error(&["p", "ephemeral", arg]);
         }
     }

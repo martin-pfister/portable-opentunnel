@@ -59,6 +59,8 @@ expect_exit() {
 expect_exit 2 "no command" "$binary"
 expect_exit 2 "invalid target" "$binary" ephemeral not-a-port
 expect_exit 2 "port 0" "$binary" ephemeral 0
+expect_exit 2 "malformed IPv6 target" "$binary" ephemeral "[:::]:3000"
+expect_exit 2 "malformed IPv6 named target" "$binary" ephemeral "web=[:::]:3000"
 expect_exit 2 "url with a target" "$binary" url 3000
 expect_exit 2 "two unnamed targets" "$binary" ephemeral 3000 4000
 expect_exit 2 "an unnamed and a named target" "$binary" ephemeral 3000 web=4000

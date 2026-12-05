@@ -246,6 +246,8 @@ fn malformed_hosts_and_ipv6_are_rejected_with_exit_2() {
         "[::1]",
         "[::1]8080",
         "[zz]:3000",
+        "[:::]:3000",
+        "[1:2]:3000",
         "[::1]:0",
         "bad host:3000",
         "exa/mple:3000",
