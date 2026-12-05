@@ -58,6 +58,9 @@ docker compose exec tunnel portable-opentunnel url --dir /state
 ```
 
 It also appears in `docker compose logs tunnel` each time the tunnel connects.
+For several services, serve them from the one tunnel with
+[named routes](#several-services-from-one-tunnel), such as
+`up web=app:3000 wiki=otherapp:8000 --dir /state`.
 No ports need publishing; the container only makes outbound connections. See
 [Docker](docs/docker.md) for getting the URL before the first start, deleting
 it, tags, and reaching services outside compose.
@@ -121,10 +124,6 @@ To know the URLs before starting, create the tunnel first:
 ./portable-opentunnel init --dir ./my-tunnel          # prints the random URL; not needed here
 ./portable-opentunnel url  --dir ./my-tunnel web wiki # prints the named URLs offline
 ```
-
-**Named URLs can be guessed**, because the tunnel's hostname appears in public
-certificate logs. Use them for services with their own authentication, or add
-a random part to each name. See [named routes](docs/operations.md#named-routes).
 
 ## More information
 
