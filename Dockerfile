@@ -41,6 +41,9 @@ RUN mkdir -p src \
     && cargo build --release --locked
 COPY src ./src
 ARG BUILD_ID=dev
+# Drop the dummy crate's artifacts first. Cargo decides by mtime, and copied
+# sources can look older than the dummy build, which would then ship as is.
+RUN cargo clean --release --package portable-opentunnel
 RUN PORTABLE_OPENTUNNEL_BUILD_ID="$BUILD_ID" cargo build --release --locked \
     && mkdir /out \
     && cp target/release/portable-opentunnel /out/portable-opentunnel
