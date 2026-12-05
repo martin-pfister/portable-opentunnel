@@ -8,13 +8,15 @@ OpenTunnel CLI. It is designed for environments such as cluster batch jobs.
 
 ## Get the binary
 
-Get the static Linux x86-64 binary from the
+Get the static Linux binary for your architecture from the
 [latest release](https://github.com/martin-pfister/portable-opentunnel/releases/latest)
-or [build from source](docs/ci.md#build-from-source).
+or [build from source](docs/ci.md#build-from-source). Supported: x86-64
+(`x86_64`) and ARM64 (`aarch64`, for example a Raspberry Pi 3 or newer with a
+64-bit OS).
 
 ```sh
 url=https://github.com/martin-pfister/portable-opentunnel/releases/latest/download
-archive=portable-opentunnel-linux-x86_64.tar.gz
+archive=portable-opentunnel-linux-$(uname -m).tar.gz   # x86_64 or aarch64
 curl -fLO "$url/$archive" && curl -fLO "$url/$archive.sha256" &&
   sha256sum -c "$archive.sha256" && tar -xzf "$archive"
 ```
