@@ -9,7 +9,7 @@ repository = "https://github.com/martin-pfister/portable-opentunnel"
 readme = "README.md"
 
 [dependencies]
-opentunnel = "=0.6.2"
+opentunnel = "=0.7.0"
 clap = { version = "4.5.51", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
