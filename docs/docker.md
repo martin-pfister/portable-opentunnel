@@ -42,8 +42,9 @@ volumes:
   and exits 143. The default stop timeout is enough, as nothing is deleted.
 - `restart: unless-stopped` brings the tunnel back with the same URL after a
   reboot or a fatal tunnel error (exit status 1).
-- For several services, add one tunnel service per service, each with its own
-  volume, so each gets its own random URL.
+- For several services, serve them all from the one tunnel with
+  [named routes](operations.md#named-routes), each at its own URL:
+  `command: up web=app:3000 wiki=otherapp:8000 --dir /state`.
 
 Use `up`, not `ephemeral`, here: `ephemeral` deletes its URL on every exit, so
 each restart would produce a new one.
@@ -66,8 +67,10 @@ docker compose run --rm --no-deps tunnel url --dir /state
 docker compose run --rm --no-deps tunnel init --dir /state
 ```
 
-`url` reads the volume only and works offline. The URL is also printed on
-stdout each time the tunnel connects: `docker compose logs tunnel`.
+With named routes, add the names to print their URLs, one per line:
+`url --dir /state web wiki`. `url` reads the volume only and works offline.
+The URLs are also printed on stdout each time the tunnel connects:
+`docker compose logs tunnel`.
 
 To retire the URL, delete it at the service before removing the volume;
 otherwise it stays registered with no credentials left to delete it:
