@@ -11,6 +11,9 @@ sdk/default/
 # ---------------------------------------------------------- build products
 /.ci-out/
 /dist/
+# A tested binary unpacked at the context root for docker builds, or
+# extracted from a release archive locally. Never tracked.
+/portable-opentunnel
 
 # ------------------------------------------------------------- local config
 .env

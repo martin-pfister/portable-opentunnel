@@ -21,6 +21,41 @@ curl -fLO "$url/$archive" && curl -fLO "$url/$archive.sha256" &&
   sha256sum -c "$archive.sha256" && tar -xzf "$archive"
 ```
 
+## Run it with Docker
+
+Multi-arch container images (x86-64 and ARM64) are published to GHCR on every
+automated build:
+
+```sh
+docker pull ghcr.io/martin-pfister/portable-opentunnel:latest
+```
+
+In a compose setup, run the tunnel as a second service and target your
+application by its service name. The state directory must be a volume so the
+URL survives container replacement:
+
+```yaml
+services:
+  app:
+    image: registry.example/my-app:1.2.3
+
+  tunnel:
+    image: ghcr.io/martin-pfister/portable-opentunnel:latest
+    command: up web=app:3000 --dir /state
+    volumes:
+      - tunnel-state:/state
+    # The tunnel deletes the URL on stop; give it time to finish.
+    stop_grace_period: 30s
+
+volumes:
+  tunnel-state:
+```
+
+The URLs appear on stdout: `docker compose logs -f tunnel`. No ports need
+publishing; the container only makes outbound connections. See
+[Docker](docs/docker.md) for tags, reaching services outside compose, and the
+non-root user.
+
 ## Quick start: temporary URL
 
 Start your application first. For a service listening on `127.0.0.1:3000`:
@@ -90,6 +125,8 @@ a random part to each name. See [named routes](docs/operations.md#named-routes).
 - `./portable-opentunnel --help` for flags and exit codes.
 - [Operations guide](docs/operations.md): timeouts, exit status, recovery, TLS,
   proxies, and static binary limitations.
+- [Docker guide](docs/docker.md): images, compose setups, and the state
+  directory in containers.
 - [Slurm example](docs/slurm.md): batch script and signal handling.
 - [Build and CI](docs/ci.md): source build, checks, and artifact validation.
 - [SDK upgrade checklist](docs/sdk-upgrades.md) for maintainers.
