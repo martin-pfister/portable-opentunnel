@@ -7,9 +7,9 @@
 # Usage:
 #   package-artifact.sh --binary PATH --target TRIPLE --outdir DIR
 #
-# The release targets and their published archive names:
-#   x86_64-unknown-linux-musl   -> portable-opentunnel-linux-x86_64
-#   aarch64-unknown-linux-musl  -> portable-opentunnel-linux-aarch64
+# The release targets and their published asset names:
+#   x86_64-unknown-linux-musl   -> portable-opentunnel-linux-x86_64.tar.gz
+#   aarch64-unknown-linux-musl  -> portable-opentunnel-linux-aarch64.tar.gz
 # The build version comes from PORTABLE_OPENTUNNEL_BUILD_ID (default: dev).
 # Other metadata comes from GITHUB_SHA (fallback: git rev-parse HEAD) and
 # GITHUB_RUN_ID / GITHUB_RUN_ATTEMPT (empty outside CI).
@@ -28,7 +28,7 @@ while [[ $# -gt 0 ]]; do
     --binary) binary=${2:?--binary needs a value}; shift 2 ;;
     --target) target=${2:?--target needs a value}; shift 2 ;;
     --outdir) outdir=${2:?--outdir needs a value}; shift 2 ;;
-    -h|--help) sed -n '2,16p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) awk '/^set -euo/{exit} NR>1{print}' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "package-artifact: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -38,7 +38,7 @@ done
 [[ -n $outdir ]] || { echo "package-artifact: --outdir is required" >&2; exit 2; }
 case $target in
   # The published asset name derives from the target triple. Keep this mapping
-  # in step with the release job's expected stems in .github/workflows/ci.yml.
+  # in step with the release job's stem derivation in .github/workflows/ci.yml.
   x86_64-unknown-linux-musl) arch=x86_64 ;;
   aarch64-unknown-linux-musl) arch=aarch64 ;;
   *) echo "package-artifact: unsupported release target: $target" >&2; exit 2 ;;
@@ -64,6 +64,19 @@ chmod 0755 "$work/$name"
 
 # The published artifact must be statically linked; verify the copy that ships.
 "$here/check-static-elf.sh" "$work/$name"
+
+# Static linkage says nothing about the CPU architecture, so the ELF machine
+# type must match the requested target, or an x86-64 binary could ship under
+# the ARM64 asset name.
+case $target in
+  x86_64-unknown-linux-musl) machine='Advanced Micro Devices X86-64' ;;
+  aarch64-unknown-linux-musl) machine='AArch64' ;;
+esac
+actual_machine=$(readelf -h "$work/$name" | sed -n 's/^[[:space:]]*Machine:[[:space:]]*//p')
+if [[ $actual_machine != "$machine" ]]; then
+  echo "package-artifact: $name was built for $actual_machine, not $machine ($target)" >&2
+  exit 1
+fi
 
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='@0' -czf \
   "$outdir/$archive.tar.gz" -C "$work" "$name"

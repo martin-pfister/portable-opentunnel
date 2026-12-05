@@ -10,8 +10,14 @@ Use the Rust toolchain pinned in [`rust-toolchain.toml`](../rust-toolchain.toml)
 Install a musl C compiler (`musl-tools` on Debian/Ubuntu) for `ring` and
 Binutils for the linkage check. On x86-64 hardware, `musl-tools` provides the
 x86-64 target; the ARM64 target needs ARM64 hardware or a cross musl toolchain
-such as [`musl.cc`'s aarch64-linux-musl-cross](https://musl.cc/) with
-`CC_aarch64_unknown_linux_musl` pointing at its compiler.
+such as [`musl.cc`'s aarch64-linux-musl-cross](https://musl.cc/). A cross
+build needs that compiler exported for both `ring`'s C sources and the final
+link, which read different variables:
+
+```bash
+export CC_aarch64_unknown_linux_musl=/opt/cross/bin/aarch64-linux-musl-gcc
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=/opt/cross/bin/aarch64-linux-musl-gcc
+```
 
 ```bash
 # x86-64:
@@ -75,13 +81,14 @@ and manual dispatches. Its first three jobs run in parallel:
    supported target, each on a native runner of its architecture
    (`ubuntu-24.04-arm` for ARM64), so the tests execute the actual binary.
 4. **Release:** on pushes to `main` only, once all three pass, publish the
-   exact tested packages.
+   exact tested packages. A `resolve` job in between records the tested
+   packages' artifact IDs for the publishing job.
 
-Every job installs the toolchain named in `rust-toolchain.toml`, the only
-place the Rust version is pinned. Actions are pinned to commit SHAs. Build and
-test jobs inherit `contents: read`; only publishing gets `contents: write`. It
-uses the built-in token and does not check out or execute repository code.
-There is no `pull_request_target` trigger.
+Every check job installs the toolchain named in `rust-toolchain.toml`, the
+only place the Rust version is pinned. Actions are pinned to commit SHAs.
+Build and test jobs inherit `contents: read`; only publishing gets
+`contents: write`. It uses the built-in token and does not check out or
+execute repository code. There is no `pull_request_target` trigger.
 
 ## How the tests run
 
@@ -111,7 +118,7 @@ The tests run target binaries directly, so cross targets need emulation.
 On pushes to `main`, the test job packages the tested binary for each target:
 `portable-opentunnel-linux-x86_64.tar.gz` and
 `portable-opentunnel-linux-aarch64.tar.gz`, each alongside
-`<archive>.tar.gz.sha256`. These public asset names stay the same across
+`<archive>.sha256`. These public asset names stay the same across
 releases; the build number is in the release tag.
 
 The publishing job downloads the tested packages from the matrix artifacts and
