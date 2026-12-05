@@ -1,16 +1,29 @@
 # Upgrading the OpenTunnel SDK
 
-[`Cargo.toml`](../Cargo.toml) pins `opentunnel = "=0.6.2"`. The audited
-[upstream revision](https://github.com/anomalyco/opentunnel/tree/1ad859e17924ec3f6741cbc4cdb54ce381c9007c/crates/opentunnel)
-is `1ad859e17924ec3f6741cbc4cdb54ce381c9007c`, recorded in the published crate's
+[`Cargo.toml`](../Cargo.toml) pins `opentunnel = "=0.7.0"`. The audited
+[upstream revision](https://github.com/anomalyco/opentunnel/tree/7e3f276b5c16cd060821109dcd130e8e59da47e9/crates/opentunnel)
+is `7e3f276b5c16cd060821109dcd130e8e59da47e9`, recorded in the published crate's
 `.cargo_vcs_info.json`. The [full 0.6.2 audit and reproduction commands](https://github.com/martin-pfister/portable-opentunnel/blob/9e1f4a32b1b69e4eb3adb4196807b5a487f0aa52/SDK-AUDIT.md)
-remain in Git history. Treat those findings as evidence about that revision,
-not a guarantee for newer releases.
+remain in Git history. Treat those findings as evidence about the revisions
+reviewed, not a guarantee for newer releases.
+
+## Upgrade record
+
+- **0.6.2 → 0.7.0** (`1ad859e` → `7e3f276`). The crate's VCS info marks the
+  tree as dirty, but its sources and `Cargo.toml.orig` are identical to
+  `crates/opentunnel` at `7e3f276`. The only code change is in `src/tunnel.rs`:
+  a new `Tunnel::ready()` future that resolves on the first attach or with the
+  error that stopped the tunnel before it, fed by a watch channel set
+  alongside the existing status updates. Storage, provisioning, removal, the
+  certificate refresh task, TLS, proxies, and the dependency tree are
+  unchanged, so every contract below still holds. The wrapper keeps observing
+  `status_watch()` and does not use `ready()`. `scripts/ci/local-checks.sh`
+  passed against the static build.
 
 ## Contracts the wrapper relies on
 
 - **Credential writers must stop before deletion.** The SDK's certificate
-  refresh task has no joined handle in 0.6.2. `Tunnel::close()` joins the
+  refresh task has no joined handle (still true in 0.7.0). `Tunnel::close()` joins the
   supervisor, not that writer. Credential writes are synchronous within SDK
   task polls. The wrapper uses a current-thread runtime and tears it down
   before remote deletion on a fresh runtime and then local cleanup.
