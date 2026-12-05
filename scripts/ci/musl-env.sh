@@ -22,7 +22,11 @@
 MUSL_TARGET=${MUSL_TARGET:-x86_64-unknown-linux-musl}
 MUSL_TARGET_ENV=$(printf '%s' "$MUSL_TARGET" | tr 'a-z-' 'A-Z_')
 linker_var="CARGO_TARGET_${MUSL_TARGET_ENV}_LINKER"
-cc_var="CC_${MUSL_TARGET_ENV}"
+# Cargo reads its linker variable in the upper-cased spelling. The `cc` crate,
+# which compiles ring's C sources, is different: it reads CC_<target> with the
+# target's dashes replaced by underscores and the original case kept, before
+# falling back to TARGET_CC and CC.
+cc_var="CC_${MUSL_TARGET//-/_}"
 
 # Persist a variable for later CI steps when running under GitHub Actions, where
 # each step is a separate shell. Locally this is a no-op.
@@ -41,17 +45,15 @@ if command -v musl-gcc >/dev/null 2>&1; then
   cc_arch=$("$MUSL_CC" -dumpmachine 2>/dev/null | cut -d- -f1)
   if [[ $cc_arch == "${MUSL_TARGET%%-*}" ]]; then
     export "$linker_var=$MUSL_CC"
-    # The `cc` crate reads CC_<target> with the same upper-cased spelling.
     export "$cc_var=$MUSL_CC"
     persist "$linker_var" "$MUSL_CC"
     persist "$cc_var" "$MUSL_CC"
     echo "musl-env: using $MUSL_CC for $MUSL_TARGET"
   else
     echo "musl-env: warning: $MUSL_CC targets $cc_arch, not $MUSL_TARGET." >&2
-    echo "musl-env: leaving $linker_var and $cc_var unset so the build fails" >&2
-    echo "musl-env: visibly instead of silently mixing architectures. For a" >&2
-    echo "musl-env: cross build, install a matching musl toolchain and point" >&2
-    echo "musl-env: both variables at its compiler." >&2
+    echo "musl-env: leaving any existing $linker_var and $cc_var settings" >&2
+    echo "musl-env: unchanged. For a cross build, install a matching musl" >&2
+    echo "musl-env: toolchain and point both variables at its compiler." >&2
   fi
 else
   echo "musl-env: warning: musl-gcc not found; relying on the default cc driver." >&2

@@ -125,6 +125,6 @@ directory, so later commands can omit `--api`; a different origin is refused.
 
 The binary is statically linked for Linux x86-64 and ARM64, so it does not
 need glibc, but it also cannot use glibc name-service plugins such as SSSD. A
-hostname that resolves in other
-programs may therefore fail here. Use a name from `/etc/hosts` or DNS, or give
-the address directly, such as `127.0.0.1:8080` or `[::1]:8080`.
+hostname that resolves in other programs may therefore fail here. Use a name
+from `/etc/hosts` or DNS, or give the address directly, such as
+`127.0.0.1:8080` or `[::1]:8080`.
