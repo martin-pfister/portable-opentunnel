@@ -177,7 +177,7 @@ impl TestCa {
         let mut roots = RootCertStore::empty();
         roots.add(self.ca_der.clone()).unwrap();
         Arc::new(
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_root_certificates(roots)
@@ -186,14 +186,23 @@ impl TestCa {
     }
 }
 
+/// The rustls crypto provider for the fixtures' own TLS, on both sides.
+///
+/// rustls 0.23.48 deprecated the *ring* provider for lacking post-quantum key
+/// exchange. It has no replacement within *ring*, and the fixtures only talk
+/// over loopback, so they keep it rather than build aws-lc-rs for the tests.
+#[allow(deprecated)]
+pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn server_config(certificates: Vec<CertificateDer<'static>>, key: Vec<u8>) -> Arc<ServerConfig> {
-    let mut config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(certificates, PrivateKeyDer::try_from(key).unwrap())
-            .unwrap();
+    let mut config = ServerConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certificates, PrivateKeyDer::try_from(key).unwrap())
+        .unwrap();
     // The fake API speaks HTTP/1.1 only.
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(config)

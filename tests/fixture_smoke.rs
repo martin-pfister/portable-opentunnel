@@ -31,9 +31,7 @@ mod installer {
 
     pub fn install() {
         ONCE.call_once(|| {
-            rustls::crypto::ring::default_provider()
-                .install_default()
-                .ok();
+            super::fake_api::crypto_provider().install_default().ok();
         });
     }
 }
